@@ -24,6 +24,7 @@ REQUIRED_EVALUATION_COLUMNS = frozenset(
 )
 VALID_SPLITS = frozenset({"dev", "test"})
 ANSWERABLE_VALUES = {"true": True, "false": False}
+SEMANTIC_RETRIEVAL_DATASET_SCHEMA_VERSION = "1.0"
 
 EvaluationSplit = Literal["dev", "test"]
 
@@ -93,7 +94,7 @@ def _query_key(query: str) -> str:
     return unicodedata.normalize("NFKC", compact).casefold()
 
 
-def load_semantic_evaluation_cases(
+def load_semantic_retrieval_cases(
     path: str | Path,
     *,
     knowledge_base_path: str | Path,
@@ -204,3 +205,16 @@ def load_semantic_evaluation_cases(
         )
 
     return cases
+
+
+def load_semantic_evaluation_cases(
+    path: str | Path,
+    *,
+    knowledge_base_path: str | Path,
+) -> list[SemanticEvaluationCase]:
+    """Backward-compatible name for the versioned semantic case loader."""
+
+    return load_semantic_retrieval_cases(
+        path,
+        knowledge_base_path=knowledge_base_path,
+    )
