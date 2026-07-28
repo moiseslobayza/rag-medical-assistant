@@ -9,3 +9,4 @@ env/
 Thumbs.db
 .env
 chroma_db/
+/artifacts/semantic-reranking/
