@@ -106,3 +106,28 @@ jobs:
           assert retrieval.documents
           assert answer.strip()
           PY
+
+      - name: Run semantic retrieval benchmark on dev
+        run: |
+          python -m src.semantic_benchmark \
+            --model intfloat/multilingual-e5-small \
+            --max-top-k 10 \
+            --split dev \
+            --output artifacts/semantic-retrieval/benchmark-dev.json
+
+      - name: Validate and summarize semantic retrieval benchmark
+        run: |
+          python scripts/summarize_semantic_benchmark.py \
+            artifacts/semantic-retrieval/benchmark-dev.json \
+            --expected-model intfloat/multilingual-e5-small \
+            --expected-split dev \
+            --expected-top-k 10
+
+      - name: Upload semantic retrieval benchmark artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-retrieval-benchmark-dev-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/semantic-retrieval/benchmark-dev.json
+          if-no-files-found: warn
+          retention-days: 14
