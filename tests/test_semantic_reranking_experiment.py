@@ -18,12 +18,16 @@ from experiments.semantic_reranking.contracts import (
     CaseComparison,
     ComparisonCounts,
     ConfusionGroupMetrics,
+    DependencyVersions,
     MacroMetricSet,
     MacroMetrics,
     MetricSet,
     RankingComparisonMetrics,
     RerankedRankingEntry,
     RerankingMetadata,
+    RerankerConfiguration,
+    RerankerMeasurements,
+    RerankerReport,
 )
 from experiments.semantic_reranking.runner import (
     BASELINE_COMMIT,
@@ -32,6 +36,10 @@ from experiments.semantic_reranking.runner import (
     SemanticRerankingRun,
     run_semantic_reranking_experiment,
     save_semantic_reranking_run,
+)
+from experiments.semantic_reranking.huggingface import (
+    MINILM_MODEL_NAME,
+    MINILM_MODEL_REVISION,
 )
 from scripts.run_semantic_reranking import main
 from src.evaluation_dataset import build_faq_id
@@ -415,6 +423,68 @@ def test_equal_scores_preserve_chroma_order_and_all_candidates(
         }
 
 
+def test_runner_collects_measured_scorer_report_after_all_queries(
+    experiment_fixture: SimpleNamespace,
+) -> None:
+    events: list[str] = []
+    versions = DependencyVersions(
+        python="3.12.13",
+        sentence_transformers="5.1.0",
+        transformers="4.56.0",
+        torch="2.8.0",
+        huggingface_hub="0.34.0",
+        numpy="2.3.0",
+        tokenizers="0.22.0",
+        safetensors="0.6.0",
+    )
+
+    class ReportingScorer(RecordingScorer):
+        def score(self, pairs):
+            events.append("score")
+            return super().score(pairs)
+
+        def report(self) -> RerankerReport:
+            events.append("report")
+            return RerankerReport(
+                configuration=RerankerConfiguration(
+                    model_name=MINILM_MODEL_NAME,
+                    model_revision=MINILM_MODEL_REVISION,
+                    device="cpu",
+                    backend="torch",
+                    dtype="float32",
+                    max_length=512,
+                    batch_size=8,
+                    runtime_snapshot_bytes=493_000_000,
+                    cpu_threads=4,
+                    dependency_versions=versions,
+                    download_time_included=False,
+                ),
+                measurements=RerankerMeasurements(
+                    model_load_seconds=1.5,
+                    first_query_latency_seconds=0.1,
+                    total_reranker_latency_seconds=1.1,
+                    median_query_latency_seconds=0.1,
+                    p95_query_latency_seconds=0.15,
+                    scored_query_count=11,
+                    scored_pair_count=110,
+                    rss_before_load_bytes=100,
+                    rss_after_load_bytes=200,
+                    approximate_peak_rss_bytes=250,
+                ),
+            )
+
+    run = _run(experiment_fixture, scorer=ReportingScorer())
+
+    assert events == ["score"] * 11 + ["report"]
+    assert run.metadata.schema_version == "1.1"
+    assert run.metadata.reranker is not None
+    assert run.metadata.reranker.model_revision == MINILM_MODEL_REVISION
+    assert run.metadata.reranker.dependency_versions == versions
+    assert run.metadata.measurements is not None
+    assert run.metadata.measurements.scored_query_count == 11
+    assert run.metadata.measurements.scored_pair_count == 110
+
+
 @pytest.mark.parametrize(
     ("scores", "message"),
     [
@@ -577,6 +647,8 @@ def test_paired_json_has_the_exact_experimental_schema(
     assert set(payload["metadata"]) == {
         field.name for field in fields(RerankingMetadata)
     }
+    assert payload["metadata"]["reranker"] is None
+    assert payload["metadata"]["measurements"] is None
     assert set(payload["metrics"]) == {
         field.name for field in fields(RankingComparisonMetrics)
     }
@@ -629,15 +701,15 @@ def test_command_routes_all_injected_dependencies(
     retriever_factory = Mock(name="retriever_factory")
     fake_run = SimpleNamespace(
         metadata=SimpleNamespace(
-            scorer_name="fake/scorer",
+            scorer_name=MINILM_MODEL_NAME,
             selected_split="dev",
             effective_top_k=10,
             requested_top_k=10,
         )
     )
 
-    def scorer_factory(name: str) -> RecordingScorer:
-        captured["scorer_name"] = name
+    def scorer_factory(**kwargs: object) -> RecordingScorer:
+        captured["scorer_factory"] = kwargs
         return scorer
 
     def experiment_runner(**kwargs: object):
@@ -652,8 +724,20 @@ def test_command_routes_all_injected_dependencies(
         [
             "--embedding-model",
             "example/e5-offline",
-            "--scorer-name",
-            "fake/scorer",
+            "--reranker-model",
+            MINILM_MODEL_NAME,
+            "--reranker-revision",
+            MINILM_MODEL_REVISION,
+            "--device",
+            "cpu",
+            "--backend",
+            "torch",
+            "--dtype",
+            "float32",
+            "--max-length",
+            "512",
+            "--batch-size",
+            "4",
             "--dataset",
             "cases.csv",
             "--knowledge-base",
@@ -668,42 +752,64 @@ def test_command_routes_all_injected_dependencies(
     )
 
     assert exit_code == 0
-    assert captured["scorer_name"] == "fake/scorer"
+    assert captured["scorer_factory"] == {
+        "model_name": MINILM_MODEL_NAME,
+        "revision": MINILM_MODEL_REVISION,
+        "device": "cpu",
+        "backend": "torch",
+        "dtype": "float32",
+        "max_length": 512,
+        "batch_size": 4,
+    }
     assert captured["runner"] == {
         "dataset_path": Path("cases.csv"),
         "knowledge_base_path": Path("knowledge.csv"),
         "embedding_model": "example/e5-offline",
-        "scorer_name": "fake/scorer",
+        "scorer_name": MINILM_MODEL_NAME,
         "scorer": scorer,
         "split": "dev",
         "candidate_top_k": 10,
         "retriever_factory": retriever_factory,
     }
     assert captured["save"] == (fake_run, output_path)
-    assert "scorer=fake/scorer, split=dev, top_k=10/10" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert f"scorer={MINILM_MODEL_NAME}" in output
+    assert f"revision={MINILM_MODEL_REVISION}" in output
 
 
-def test_command_without_an_adapter_fails_before_running(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    runner = Mock(name="experiment_runner")
+@pytest.mark.parametrize("batch_size", ["0", "-1", "not-an-integer"])
+def test_command_rejects_invalid_batch_size(batch_size: str) -> None:
+    scorer_factory = Mock(name="scorer_factory")
 
-    exit_code = main(
-        [
-            "--scorer-name",
-            "missing/scorer",
-            "--output",
-            str(tmp_path / "unused.json"),
-        ],
-        experiment_runner=runner,
-    )
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--batch-size",
+                batch_size,
+                "--output",
+                "unused.json",
+            ],
+            scorer_factory=scorer_factory,
+        )
 
-    assert exit_code == 2
-    runner.assert_not_called()
-    assert "No semantic reranker scorer adapter is configured" in (
-        capsys.readouterr().err
-    )
+    scorer_factory.assert_not_called()
+
+
+def test_command_rejects_holdout_split_before_creating_adapter() -> None:
+    scorer_factory = Mock(name="scorer_factory")
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "--split",
+                "test",
+                "--output",
+                "unused.json",
+            ],
+            scorer_factory=scorer_factory,
+        )
+
+    scorer_factory.assert_not_called()
 
 
 def test_command_help_does_not_load_ml_integrations() -> None:
@@ -712,7 +818,13 @@ import importlib.abc
 import runpy
 import sys
 
-blocked = {"chromadb", "sentence_transformers", "torch", "transformers"}
+blocked = {
+    "chromadb",
+    "huggingface_hub",
+    "sentence_transformers",
+    "torch",
+    "transformers",
+}
 
 class BlockedImportFinder(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -743,10 +855,26 @@ runpy.run_module("scripts.run_semantic_reranking", run_name="__main__")
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "--split {dev}" in completed.stdout
-    assert "--scorer-name" in completed.stdout
+    assert "--reranker-model" in completed.stdout
+    assert "--reranker-revision" in completed.stdout
+    assert "--batch-size" in completed.stdout
 
 
-def test_script_path_is_directly_executable() -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        [sys.executable, str(SCRIPT_PATH), "--help"],
+        [
+            sys.executable,
+            "-m",
+            "scripts.run_semantic_reranking",
+            "--help",
+        ],
+    ],
+)
+def test_script_help_is_executable_from_path_and_module(
+    command: list[str],
+) -> None:
     environment = {
         **os.environ,
         "HF_DATASETS_OFFLINE": "1",
@@ -756,7 +884,7 @@ def test_script_path_is_directly_executable() -> None:
     }
 
     completed = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), "--help"],
+        command,
         cwd=PROJECT_ROOT,
         env=environment,
         capture_output=True,
@@ -765,4 +893,4 @@ def test_script_path_is_directly_executable() -> None:
     )
 
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "--scorer-name" in completed.stdout
+    assert "--reranker-model" in completed.stdout

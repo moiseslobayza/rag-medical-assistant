@@ -42,12 +42,13 @@ from .contracts import (
     RerankedRankingEntry,
     RerankingClassification,
     RerankingMetadata,
+    RerankerReport,
     SemanticRerankingRun,
     TargetMetrics,
 )
 
 
-RERANKING_SCHEMA_VERSION = "1.0"
+RERANKING_SCHEMA_VERSION = "1.1"
 BASELINE_COMMIT = "dfeed35eab04b1ee4b7155dfae8efe4a1dac4f5a"
 EXPECTED_CORPUS_SHA256 = (
     "b3009176f1fea729704e38722d47cdb6d861adcec0e07f80180f151c4adbc17c"
@@ -72,6 +73,7 @@ class Retriever(Protocol):
 
 RetrieverFactory = Callable[..., Retriever]
 CaseLoader = Callable[..., list[SemanticEvaluationCase]]
+ScorerReportProvider = Callable[[], RerankerReport]
 
 
 @dataclass(frozen=True)
@@ -732,6 +734,72 @@ def _assert_expected_baseline(
             )
 
 
+def _validate_reranker_report(
+    report: RerankerReport,
+    *,
+    expected_queries: int,
+    expected_pairs: int,
+) -> None:
+    configuration = report.configuration
+    measurements = report.measurements
+    if (
+        isinstance(configuration.max_length, bool)
+        or configuration.max_length < 1
+        or isinstance(configuration.batch_size, bool)
+        or configuration.batch_size < 1
+        or isinstance(configuration.cpu_threads, bool)
+        or configuration.cpu_threads < 1
+        or isinstance(configuration.runtime_snapshot_bytes, bool)
+        or configuration.runtime_snapshot_bytes < 0
+    ):
+        raise ValueError("Reranker configuration contains invalid numeric values.")
+    if configuration.download_time_included:
+        raise ValueError(
+            "Reranker download time must be excluded from measurements."
+        )
+    if measurements.scored_query_count != expected_queries:
+        raise ValueError(
+            "Reranker report query count does not match evaluated cases."
+        )
+    if measurements.scored_pair_count != expected_pairs:
+        raise ValueError(
+            "Reranker report pair count does not match evaluated candidates."
+        )
+    for field in (
+        "model_load_seconds",
+        "total_reranker_latency_seconds",
+    ):
+        value = getattr(measurements, field)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(
+                f"Reranker measurement {field} must be finite and non-negative."
+            )
+    for field in (
+        "first_query_latency_seconds",
+        "median_query_latency_seconds",
+        "p95_query_latency_seconds",
+    ):
+        value = getattr(measurements, field)
+        if value is None or not math.isfinite(value) or value < 0:
+            raise ValueError(
+                f"Reranker measurement {field} must be finite and non-negative."
+            )
+    for field in (
+        "rss_before_load_bytes",
+        "rss_after_load_bytes",
+        "approximate_peak_rss_bytes",
+    ):
+        value = getattr(measurements, field)
+        if value is not None and (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+        ):
+            raise ValueError(
+                f"Reranker measurement {field} must be non-negative or null."
+            )
+
+
 def run_semantic_reranking_experiment(
     *,
     dataset_path: str | Path,
@@ -745,6 +813,7 @@ def run_semantic_reranking_experiment(
     expected_baseline_metrics: MetricSet | None = EXPECTED_BASELINE_METRICS,
     retriever_factory: RetrieverFactory | None = None,
     case_loader: CaseLoader = load_development_cases,
+    scorer_report_provider: ScorerReportProvider | None = None,
 ) -> SemanticRerankingRun:
     """Compare Chroma order with an injected scorer over the same dev candidates."""
 
@@ -817,6 +886,19 @@ def run_semantic_reranking_experiment(
             expected_baseline_metrics,
         )
 
+    report_provider = scorer_report_provider
+    if report_provider is None:
+        candidate_provider = getattr(scorer, "report", None)
+        if callable(candidate_provider):
+            report_provider = candidate_provider
+    report = report_provider() if report_provider is not None else None
+    if report is not None:
+        _validate_reranker_report(
+            report,
+            expected_queries=len(comparisons),
+            expected_pairs=len(comparisons) * effective_top_k,
+        )
+
     return SemanticRerankingRun(
         metadata=RerankingMetadata(
             schema_version=RERANKING_SCHEMA_VERSION,
@@ -831,6 +913,8 @@ def run_semantic_reranking_experiment(
             document_count=document_count,
             dataset_schema_version=SEMANTIC_RETRIEVAL_DATASET_SCHEMA_VERSION,
             case_count=len(comparisons),
+            reranker=report.configuration if report is not None else None,
+            measurements=report.measurements if report is not None else None,
         ),
         metrics=metrics,
         confusion_groups=_confusion_group_metrics(comparisons),

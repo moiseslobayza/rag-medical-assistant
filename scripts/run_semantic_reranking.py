@@ -14,6 +14,15 @@ from experiments.semantic_reranking.contracts import (
     CandidateScorer,
     SemanticRerankingRun,
 )
+from experiments.semantic_reranking.huggingface import (
+    DEFAULT_BATCH_SIZE,
+    MINILM_BACKEND,
+    MINILM_DEVICE,
+    MINILM_DTYPE,
+    MINILM_MAX_LENGTH,
+    MINILM_MODEL_NAME,
+    MINILM_MODEL_REVISION,
+)
 from experiments.semantic_reranking.runner import (
     CANDIDATE_TOP_K,
     RetrieverFactory,
@@ -23,9 +32,19 @@ from experiments.semantic_reranking.runner import (
 from src.config import DEFAULT_RAG_CONFIG
 
 
-ScorerFactory = Callable[[str], CandidateScorer]
+ScorerFactory = Callable[..., CandidateScorer]
 ExperimentRunner = Callable[..., SemanticRerankingRun]
 ArtifactSaver = Callable[[SemanticRerankingRun, str | Path], Path]
+
+
+def _positive_integer(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be an integer") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be greater than or equal to 1")
+    return parsed
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -41,9 +60,44 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Exact embedding model used to construct the Chroma baseline.",
     )
     parser.add_argument(
-        "--scorer-name",
-        required=True,
-        help="Stable name recorded for the injected reranking scorer.",
+        "--reranker-model",
+        choices=(MINILM_MODEL_NAME,),
+        default=MINILM_MODEL_NAME,
+    )
+    parser.add_argument(
+        "--reranker-revision",
+        choices=(MINILM_MODEL_REVISION,),
+        default=MINILM_MODEL_REVISION,
+    )
+    parser.add_argument(
+        "--device",
+        choices=(MINILM_DEVICE,),
+        default=MINILM_DEVICE,
+    )
+    parser.add_argument(
+        "--backend",
+        choices=(MINILM_BACKEND,),
+        default=MINILM_BACKEND,
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=(MINILM_DTYPE,),
+        default=MINILM_DTYPE,
+    )
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        choices=(MINILM_MAX_LENGTH,),
+        default=MINILM_MAX_LENGTH,
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=_positive_integer,
+        default=DEFAULT_BATCH_SIZE,
+        help=(
+            "Conservative pairs per CPU batch; Top-10 uses two batches "
+            f"(default: {DEFAULT_BATCH_SIZE})."
+        ),
     )
     parser.add_argument(
         "--split",
@@ -80,21 +134,28 @@ def main(
 ) -> int:
     arguments = build_argument_parser().parse_args(argv)
     if scorer_factory is None:
-        print(
-            "No semantic reranker scorer adapter is configured. "
-            "Inject a scorer factory for this experimental harness.",
-            file=sys.stderr,
+        from experiments.semantic_reranking.huggingface import (
+            MiniLMCrossEncoderScorer,
         )
-        return 2
 
-    scorer = scorer_factory(arguments.scorer_name)
+        scorer_factory = MiniLMCrossEncoderScorer
+
+    scorer = scorer_factory(
+        model_name=arguments.reranker_model,
+        revision=arguments.reranker_revision,
+        device=arguments.device,
+        backend=arguments.backend,
+        dtype=arguments.dtype,
+        max_length=arguments.max_length,
+        batch_size=arguments.batch_size,
+    )
     run_experiment = experiment_runner or run_semantic_reranking_experiment
     save_artifact = artifact_saver or save_semantic_reranking_run
     run = run_experiment(
         dataset_path=arguments.dataset,
         knowledge_base_path=arguments.knowledge_base,
         embedding_model=arguments.embedding_model,
-        scorer_name=arguments.scorer_name,
+        scorer_name=arguments.reranker_model,
         scorer=scorer,
         split=arguments.split,
         candidate_top_k=CANDIDATE_TOP_K,
@@ -104,6 +165,7 @@ def main(
     print(
         "Semantic reranking experiment completed: "
         f"scorer={run.metadata.scorer_name}, "
+        f"revision={arguments.reranker_revision}, "
         f"split={run.metadata.selected_split}, "
         f"top_k={run.metadata.effective_top_k}/"
         f"{run.metadata.requested_top_k}"

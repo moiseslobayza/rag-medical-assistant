@@ -16,6 +16,57 @@ class CandidateScorer(Protocol):
 
 
 @dataclass(frozen=True)
+class DependencyVersions:
+    python: str
+    sentence_transformers: str | None
+    transformers: str | None
+    torch: str | None
+    huggingface_hub: str | None
+    numpy: str | None
+    tokenizers: str | None
+    safetensors: str | None
+
+
+@dataclass(frozen=True)
+class RerankerConfiguration:
+    model_name: str
+    model_revision: str
+    device: str
+    backend: str
+    dtype: str
+    max_length: int
+    batch_size: int
+    runtime_snapshot_bytes: int
+    cpu_threads: int
+    dependency_versions: DependencyVersions
+    download_time_included: bool
+
+
+@dataclass(frozen=True)
+class RerankerMeasurements:
+    model_load_seconds: float
+    first_query_latency_seconds: float | None
+    total_reranker_latency_seconds: float
+    median_query_latency_seconds: float | None
+    p95_query_latency_seconds: float | None
+    scored_query_count: int
+    scored_pair_count: int
+    rss_before_load_bytes: int | None
+    rss_after_load_bytes: int | None
+    approximate_peak_rss_bytes: int | None
+
+
+@dataclass(frozen=True)
+class RerankerReport:
+    configuration: RerankerConfiguration
+    measurements: RerankerMeasurements
+
+
+class RerankerReportProvider(Protocol):
+    def report(self) -> RerankerReport: ...
+
+
+@dataclass(frozen=True)
 class MetricSet:
     recall_at_1: float | None
     recall_at_3: float | None
@@ -134,6 +185,8 @@ class RerankingMetadata:
     document_count: int
     dataset_schema_version: str
     case_count: int
+    reranker: RerankerConfiguration | None
+    measurements: RerankerMeasurements | None
 
 
 @dataclass(frozen=True)
