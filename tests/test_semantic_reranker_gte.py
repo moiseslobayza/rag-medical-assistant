@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -904,13 +904,41 @@ def test_offline_preflight_accepts_both_exact_commits_in_one_cache(
 
 def test_offline_preflight_uses_hugging_face_local_cache_api(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _seed_preflight_cache(tmp_path)
+    try_to_load_from_cache = Mock(
+        side_effect=lambda **kwargs: str(
+            _expected_cached_file(
+                cache_root=Path(kwargs["cache_dir"]),
+                repository=kwargs["repo_id"],
+                revision=kwargs["revision"],
+                filename=kwargs["filename"],
+            )
+        )
+    )
+    fake_hugging_face_hub = ModuleType("huggingface_hub")
+    fake_hugging_face_hub.try_to_load_from_cache = try_to_load_from_cache
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        fake_hugging_face_hub,
+    )
 
     assert _run_offline_preflight(
         cache_root=tmp_path,
         hash_reader=_pinned_preflight_hash,
     ) == tmp_path.resolve()
+    assert [call.kwargs for call in try_to_load_from_cache.call_args_list] == [
+        {
+            "repo_id": request.repository,
+            "filename": request.filename,
+            "revision": request.revision,
+            "cache_dir": str(tmp_path.resolve()),
+            "repo_type": "model",
+        }
+        for request in GTE_OFFLINE_PREFLIGHT_REQUESTS
+    ]
 
 
 def test_offline_preflight_rejects_code_cached_under_wrong_revision(
