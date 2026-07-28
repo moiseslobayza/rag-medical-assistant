@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import ContextManager, Protocol
+from typing import ContextManager, Literal, Protocol
 
 from .contracts import (
     GTERerankerConfiguration,
@@ -146,7 +146,109 @@ RemoteTreeReader = Callable[..., Sequence[str]]
 CrossEncoderFactory = Callable[..., GTECrossEncoderModel]
 XFormersPresenceReader = Callable[[], bool]
 ActivationValidator = Callable[[object], None]
-DynamicModuleCacheFactory = Callable[[], ContextManager[Path]]
+ExecutionCacheFactory = Callable[[], ContextManager[Path]]
+OfflineCacheFileResolver = Callable[..., Path | None]
+PreflightHashReader = Callable[[Path], str]
+PreflightStage = Literal["processor", "config", "model"]
+
+
+@dataclass(frozen=True)
+class OfflineCacheRequest:
+    stage: PreflightStage
+    repository: str
+    filename: str
+    revision: str
+    expected_sha256: str
+
+
+class GTEOfflinePreflightError(RuntimeError):
+    """Structured fail-closed error without exposing file contents."""
+
+    def __init__(
+        self,
+        *,
+        reason: str,
+        stage: PreflightStage,
+        repository: str,
+        filename: str,
+        revision: str,
+        cache_root: Path,
+    ) -> None:
+        self.reason = reason
+        self.stage = stage
+        self.repository = repository
+        self.filename = filename
+        self.revision = revision
+        self.cache_root = cache_root.resolve()
+        safe_cache_root = f"<isolated-cache>/{self.cache_root.name}"
+        super().__init__(
+            "Pinned GTE offline preflight failed: "
+            f"reason={reason}, stage={stage}, "
+            f"repository={repository}, file={filename}, "
+            f"revision={revision}, cache_root={safe_cache_root}."
+        )
+
+
+GTE_OFFLINE_PREFLIGHT_REQUESTS = (
+    OfflineCacheRequest(
+        stage="processor",
+        repository=GTE_MODEL_NAME,
+        filename="tokenizer.json",
+        revision=GTE_MODEL_REVISION,
+        expected_sha256=GTE_MODEL_FILE_SHA256["tokenizer.json"],
+    ),
+    OfflineCacheRequest(
+        stage="processor",
+        repository=GTE_MODEL_NAME,
+        filename="tokenizer_config.json",
+        revision=GTE_MODEL_REVISION,
+        expected_sha256=GTE_MODEL_FILE_SHA256["tokenizer_config.json"],
+    ),
+    OfflineCacheRequest(
+        stage="processor",
+        repository=GTE_MODEL_NAME,
+        filename="special_tokens_map.json",
+        revision=GTE_MODEL_REVISION,
+        expected_sha256=GTE_MODEL_FILE_SHA256[
+            "special_tokens_map.json"
+        ],
+    ),
+    OfflineCacheRequest(
+        stage="processor",
+        repository=GTE_CODE_REPOSITORY,
+        filename="configuration.py",
+        revision=GTE_CODE_REVISION,
+        expected_sha256=GTE_CODE_FILE_SHA256["configuration.py"],
+    ),
+    OfflineCacheRequest(
+        stage="config",
+        repository=GTE_MODEL_NAME,
+        filename="config.json",
+        revision=GTE_MODEL_REVISION,
+        expected_sha256=GTE_MODEL_FILE_SHA256["config.json"],
+    ),
+    OfflineCacheRequest(
+        stage="config",
+        repository=GTE_CODE_REPOSITORY,
+        filename="configuration.py",
+        revision=GTE_CODE_REVISION,
+        expected_sha256=GTE_CODE_FILE_SHA256["configuration.py"],
+    ),
+    OfflineCacheRequest(
+        stage="model",
+        repository=GTE_MODEL_NAME,
+        filename="model.safetensors",
+        revision=GTE_MODEL_REVISION,
+        expected_sha256=GTE_MODEL_FILE_SHA256["model.safetensors"],
+    ),
+    OfflineCacheRequest(
+        stage="model",
+        repository=GTE_CODE_REPOSITORY,
+        filename="modeling.py",
+        revision=GTE_CODE_REVISION,
+        expected_sha256=GTE_CODE_FILE_SHA256["modeling.py"],
+    ),
+)
 
 
 def _read_pinned_remote_tree(
@@ -233,6 +335,7 @@ def _resolve_pinned_snapshot(
     repository: str,
     revision: str,
     allowed_files: Sequence[str],
+    cache_root: Path,
 ) -> Path:
     from huggingface_hub import snapshot_download
 
@@ -240,6 +343,7 @@ def _resolve_pinned_snapshot(
         snapshot_download(
             repo_id=repository,
             revision=revision,
+            cache_dir=str(cache_root),
             allow_patterns=list(allowed_files),
         )
     )
@@ -369,6 +473,233 @@ def _validate_verified_snapshot(
             )
 
 
+def _resolve_offline_cached_file(
+    *,
+    repository: str,
+    filename: str,
+    revision: str,
+    cache_root: Path,
+) -> Path | None:
+    from huggingface_hub import try_to_load_from_cache
+
+    cached = try_to_load_from_cache(
+        repo_id=repository,
+        filename=filename,
+        revision=revision,
+        cache_dir=str(cache_root),
+        repo_type="model",
+    )
+    return Path(cached) if isinstance(cached, str) else None
+
+
+def _expected_cached_file(
+    *,
+    cache_root: Path,
+    repository: str,
+    revision: str,
+    filename: str,
+) -> Path:
+    return (
+        _expected_cached_snapshot(
+            cache_root=cache_root,
+            repository=repository,
+            revision=revision,
+        )
+        / filename
+    ).absolute()
+
+
+def _expected_cached_snapshot(
+    *,
+    cache_root: Path,
+    repository: str,
+    revision: str,
+) -> Path:
+    repository_directory = "models--" + repository.replace("/", "--")
+    return (
+        cache_root
+        / repository_directory
+        / "snapshots"
+        / revision
+    ).absolute()
+
+
+def _validate_resolved_snapshot_cache(
+    *,
+    cache_root: Path,
+    snapshot_path: Path,
+    stage: PreflightStage,
+    repository: str,
+    filename: str,
+    revision: str,
+) -> None:
+    expected = _expected_cached_snapshot(
+        cache_root=cache_root,
+        repository=repository,
+        revision=revision,
+    )
+    if snapshot_path.absolute() != expected:
+        raise GTEOfflinePreflightError(
+            reason="snapshot_cache_root_mismatch",
+            stage=stage,
+            repository=repository,
+            filename=filename,
+            revision=revision,
+            cache_root=cache_root,
+        )
+
+
+def _run_offline_preflight(
+    *,
+    cache_root: Path,
+    cache_file_resolver: OfflineCacheFileResolver | None = None,
+    hash_reader: PreflightHashReader = _sha256_file,
+    requests: Sequence[
+        OfflineCacheRequest
+    ] = GTE_OFFLINE_PREFLIGHT_REQUESTS,
+) -> Path:
+    root = cache_root.resolve()
+    resolve_cached_file = (
+        cache_file_resolver or _resolve_offline_cached_file
+    )
+    if not root.is_dir():
+        request = requests[0]
+        raise GTEOfflinePreflightError(
+            reason="cache_root_missing",
+            stage=request.stage,
+            repository=request.repository,
+            filename=request.filename,
+            revision=request.revision,
+            cache_root=root,
+        )
+
+    expected_revisions = {
+        GTE_MODEL_NAME: GTE_MODEL_REVISION,
+        GTE_CODE_REPOSITORY: GTE_CODE_REVISION,
+    }
+    for request in requests:
+        expected_revision = expected_revisions.get(request.repository)
+        if (
+            expected_revision is None
+            or request.revision != expected_revision
+            or not _IMMUTABLE_REVISION.fullmatch(request.revision)
+        ):
+            raise GTEOfflinePreflightError(
+                reason="untrusted_repository_or_revision",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            )
+        try:
+            cached_file = resolve_cached_file(
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            )
+        except Exception as error:
+            raise GTEOfflinePreflightError(
+                reason="local_cache_resolution_failed",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            ) from error
+
+        expected_path = _expected_cached_file(
+            cache_root=root,
+            repository=request.repository,
+            revision=request.revision,
+            filename=request.filename,
+        )
+        if cached_file is None:
+            raise GTEOfflinePreflightError(
+                reason="file_not_cached",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            )
+        observed_path = cached_file.absolute()
+        if observed_path != expected_path or not observed_path.is_file():
+            raise GTEOfflinePreflightError(
+                reason="cache_location_mismatch",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            )
+        try:
+            observed_sha256 = hash_reader(observed_path)
+        except Exception as error:
+            raise GTEOfflinePreflightError(
+                reason="sha256_read_failed",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            ) from error
+        if observed_sha256 != request.expected_sha256:
+            raise GTEOfflinePreflightError(
+                reason="sha256_mismatch",
+                stage=request.stage,
+                repository=request.repository,
+                filename=request.filename,
+                revision=request.revision,
+                cache_root=root,
+            )
+    return root
+
+
+def _validate_shared_cache_root(
+    *,
+    preflight_cache_root: Path,
+    cross_encoder_cache_root: Path,
+) -> Path:
+    preflight_root = preflight_cache_root.resolve()
+    cross_encoder_root = cross_encoder_cache_root.resolve()
+    if preflight_root != cross_encoder_root:
+        raise GTEOfflinePreflightError(
+            reason="cache_root_mismatch",
+            stage="processor",
+            repository=GTE_CODE_REPOSITORY,
+            filename="configuration.py",
+            revision=GTE_CODE_REVISION,
+            cache_root=cross_encoder_root,
+        )
+    return cross_encoder_root
+
+
+def _validate_code_revision_contract(
+    *,
+    cache_root: Path,
+    processor_kwargs: Mapping[str, object],
+    config_kwargs: Mapping[str, object],
+    model_kwargs: Mapping[str, object],
+) -> None:
+    contracts = (
+        ("processor", "configuration.py", processor_kwargs),
+        ("config", "configuration.py", config_kwargs),
+        ("model", "modeling.py", model_kwargs),
+    )
+    for stage, filename, arguments in contracts:
+        if arguments.get("code_revision") != GTE_CODE_REVISION:
+            raise GTEOfflinePreflightError(
+                reason="code_revision_missing_or_mismatched",
+                stage=stage,
+                repository=GTE_CODE_REPOSITORY,
+                filename=filename,
+                revision=str(arguments.get("code_revision") or "<empty>"),
+                cache_root=cache_root,
+            )
+
+
 @contextmanager
 def _offline_loading_environment() -> Iterator[None]:
     previous = {name: os.environ.get(name) for name in _OFFLINE_ENVIRONMENT}
@@ -430,24 +761,25 @@ def _telemetry_disabled_environment() -> Iterator[None]:
 
 
 @contextmanager
-def _isolated_dynamic_module_cache() -> Iterator[Path]:
-    """Give Transformers a fresh cache for the verified remote code."""
+def _isolated_execution_cache() -> Iterator[Path]:
+    """Share one fresh Hub cache while isolating dynamic remote modules."""
 
     previous_environment = os.environ.get("HF_MODULES_CACHE")
     previous_sys_path = list(sys.path)
-    displaced_modules = {
-        name: module
-        for name, module in tuple(sys.modules.items())
-        if name == "transformers_modules"
-        or name.startswith("transformers_modules.")
-    }
-    for name in displaced_modules:
-        sys.modules.pop(name, None)
-
-    patched_cache_attributes: list[tuple[object, object]] = []
-    with tempfile.TemporaryDirectory(prefix="rag-gte-modules-") as directory:
+    with tempfile.TemporaryDirectory(prefix="rag-gte-cache-") as directory:
         cache_path = Path(directory).resolve()
-        os.environ["HF_MODULES_CACHE"] = str(cache_path)
+        module_cache_path = cache_path / "modules"
+        displaced_modules = {
+            name: module
+            for name, module in tuple(sys.modules.items())
+            if name == "transformers_modules"
+            or name.startswith("transformers_modules.")
+        }
+        for name in displaced_modules:
+            sys.modules.pop(name, None)
+
+        patched_cache_attributes: list[tuple[object, object]] = []
+        os.environ["HF_MODULES_CACHE"] = str(module_cache_path)
         for module_name in (
             "transformers.utils",
             "transformers.dynamic_module_utils",
@@ -456,7 +788,7 @@ def _isolated_dynamic_module_cache() -> Iterator[Path]:
             if module is not None and hasattr(module, "HF_MODULES_CACHE"):
                 previous = getattr(module, "HF_MODULES_CACHE")
                 patched_cache_attributes.append((module, previous))
-                setattr(module, "HF_MODULES_CACHE", str(cache_path))
+                setattr(module, "HF_MODULES_CACHE", str(module_cache_path))
         try:
             yield cache_path
         finally:
@@ -481,18 +813,34 @@ def _load_gte_cross_encoder(
     model_name: str,
     revision: str,
     code_revision: str,
+    cache_root: Path,
     device: str,
     backend: str,
     dtype: str,
     max_length: int,
 ) -> GTECrossEncoderModel:
+    if dtype != GTE_DTYPE:
+        raise ValueError(f"GTE dtype must be {GTE_DTYPE}.")
+    processor_kwargs = {"code_revision": code_revision}
+    config_kwargs = {"code_revision": code_revision}
+    model_revision_kwargs = {"code_revision": code_revision}
+    _validate_code_revision_contract(
+        cache_root=cache_root,
+        processor_kwargs=processor_kwargs,
+        config_kwargs=config_kwargs,
+        model_kwargs=model_revision_kwargs,
+    )
+
     import torch
     from sentence_transformers import CrossEncoder
 
-    if dtype != GTE_DTYPE:
-        raise ValueError(f"GTE dtype must be {GTE_DTYPE}.")
+    model_kwargs = {
+        **model_revision_kwargs,
+        "dtype": torch.float32,
+    }
     return CrossEncoder(
         model_name,
+        cache_folder=str(cache_root),
         revision=revision,
         device=device,
         backend=backend,
@@ -500,11 +848,9 @@ def _load_gte_cross_encoder(
         local_files_only=True,
         trust_remote_code=True,
         activation_fn=torch.nn.Identity(),
-        config_kwargs={"code_revision": code_revision},
-        model_kwargs={
-            "code_revision": code_revision,
-            "dtype": torch.float32,
-        },
+        processor_kwargs=processor_kwargs,
+        config_kwargs=config_kwargs,
+        model_kwargs=model_kwargs,
     )
 
 
@@ -664,7 +1010,9 @@ class GTECrossEncoderScorer:
         remote_tree_reader: RemoteTreeReader | None = None,
         cross_encoder_factory: CrossEncoderFactory | None = None,
         activation_validator: ActivationValidator | None = None,
-        dynamic_module_cache_factory: DynamicModuleCacheFactory | None = None,
+        execution_cache_factory: ExecutionCacheFactory | None = None,
+        cache_file_resolver: OfflineCacheFileResolver | None = None,
+        preflight_hash_reader: PreflightHashReader = _sha256_file,
         clock: Clock = time.perf_counter,
         memory_reader: MemoryReader | None = None,
         version_reader: VersionReader | None = None,
@@ -700,96 +1048,123 @@ class GTECrossEncoderScorer:
         resolve_snapshot = snapshot_resolver or _resolve_pinned_snapshot
         verify_snapshot = snapshot_verifier or _verify_snapshot
         read_remote_tree = remote_tree_reader or _read_pinned_remote_tree
-        create_module_cache = (
-            dynamic_module_cache_factory
-            or _isolated_dynamic_module_cache
+        create_execution_cache = (
+            execution_cache_factory or _isolated_execution_cache
         )
         with _telemetry_disabled_environment():
-            model_remote_python = _verify_remote_python_manifest(
-                repository=model_name,
-                revision=revision,
-                remote_files=read_remote_tree(
+            with create_execution_cache() as requested_cache_root:
+                cache_root = Path(requested_cache_root).resolve()
+                model_remote_python = _verify_remote_python_manifest(
                     repository=model_name,
                     revision=revision,
-                ),
-                allowed_python_files=(),
-            )
-            code_remote_python = _verify_remote_python_manifest(
-                repository=code_repository,
-                revision=code_revision,
-                remote_files=read_remote_tree(
+                    remote_files=read_remote_tree(
+                        repository=model_name,
+                        revision=revision,
+                    ),
+                    allowed_python_files=(),
+                )
+                code_remote_python = _verify_remote_python_manifest(
                     repository=code_repository,
                     revision=code_revision,
-                ),
-                allowed_python_files=GTE_CODE_FILES,
-            )
-            model_path = Path(
-                resolve_snapshot(
+                    remote_files=read_remote_tree(
+                        repository=code_repository,
+                        revision=code_revision,
+                    ),
+                    allowed_python_files=GTE_CODE_FILES,
+                )
+                model_path = Path(
+                    resolve_snapshot(
+                        repository=model_name,
+                        revision=revision,
+                        allowed_files=GTE_MODEL_FILES,
+                        cache_root=cache_root,
+                    )
+                )
+                code_path = Path(
+                    resolve_snapshot(
+                        repository=code_repository,
+                        revision=code_revision,
+                        allowed_files=GTE_CODE_FILES,
+                        cache_root=cache_root,
+                    )
+                )
+                _validate_resolved_snapshot_cache(
+                    cache_root=cache_root,
+                    snapshot_path=model_path,
+                    stage="processor",
                     repository=model_name,
+                    filename="tokenizer.json",
                     revision=revision,
-                    allowed_files=GTE_MODEL_FILES,
                 )
-            )
-            model_snapshot = verify_snapshot(
-                repository=model_name,
-                revision=revision,
-                snapshot_path=model_path,
-                allowed_files=GTE_MODEL_FILES,
-                expected_sha256=GTE_MODEL_FILE_SHA256,
-                allowed_python_files=(),
-            )
-            _validate_verified_snapshot(
-                model_snapshot,
-                repository=model_name,
-                revision=revision,
-                allowed_files=GTE_MODEL_FILES,
-                expected_sha256=GTE_MODEL_FILE_SHA256,
-            )
-
-            code_path = Path(
-                resolve_snapshot(
+                _validate_resolved_snapshot_cache(
+                    cache_root=cache_root,
+                    snapshot_path=code_path,
+                    stage="processor",
                     repository=code_repository,
+                    filename="configuration.py",
                     revision=code_revision,
-                    allowed_files=GTE_CODE_FILES,
                 )
-            )
-            code_snapshot = verify_snapshot(
-                repository=code_repository,
-                revision=code_revision,
-                snapshot_path=code_path,
-                allowed_files=GTE_CODE_FILES,
-                expected_sha256=GTE_CODE_FILE_SHA256,
-                allowed_python_files=GTE_CODE_FILES,
-            )
-            _validate_verified_snapshot(
-                code_snapshot,
-                repository=code_repository,
-                revision=code_revision,
-                allowed_files=GTE_CODE_FILES,
-                expected_sha256=GTE_CODE_FILE_SHA256,
-            )
-            self.model_snapshot = model_snapshot
-            self.code_snapshot = code_snapshot
-            self.model_remote_python = model_remote_python
-            self.code_remote_python = code_remote_python
 
-            before_load = self._sample_memory()
-            load_started = self._clock()
-            create_cross_encoder = (
-                cross_encoder_factory or _load_gte_cross_encoder
-            )
-            with _offline_loading_environment():
-                with create_module_cache():
+                with _offline_loading_environment():
+                    preflight_cache_root = _run_offline_preflight(
+                        cache_root=cache_root,
+                        cache_file_resolver=cache_file_resolver,
+                        hash_reader=preflight_hash_reader,
+                    )
+                    shared_cache_root = _validate_shared_cache_root(
+                        preflight_cache_root=preflight_cache_root,
+                        cross_encoder_cache_root=cache_root,
+                    )
+                    model_snapshot = verify_snapshot(
+                        repository=model_name,
+                        revision=revision,
+                        snapshot_path=model_path,
+                        allowed_files=GTE_MODEL_FILES,
+                        expected_sha256=GTE_MODEL_FILE_SHA256,
+                        allowed_python_files=(),
+                    )
+                    _validate_verified_snapshot(
+                        model_snapshot,
+                        repository=model_name,
+                        revision=revision,
+                        allowed_files=GTE_MODEL_FILES,
+                        expected_sha256=GTE_MODEL_FILE_SHA256,
+                    )
+                    code_snapshot = verify_snapshot(
+                        repository=code_repository,
+                        revision=code_revision,
+                        snapshot_path=code_path,
+                        allowed_files=GTE_CODE_FILES,
+                        expected_sha256=GTE_CODE_FILE_SHA256,
+                        allowed_python_files=GTE_CODE_FILES,
+                    )
+                    _validate_verified_snapshot(
+                        code_snapshot,
+                        repository=code_repository,
+                        revision=code_revision,
+                        allowed_files=GTE_CODE_FILES,
+                        expected_sha256=GTE_CODE_FILE_SHA256,
+                    )
+                    self.model_snapshot = model_snapshot
+                    self.code_snapshot = code_snapshot
+                    self.model_remote_python = model_remote_python
+                    self.code_remote_python = code_remote_python
+                    before_load = self._sample_memory()
+                    load_started = self._clock()
+                    create_cross_encoder = (
+                        cross_encoder_factory or _load_gte_cross_encoder
+                    )
                     self.model = create_cross_encoder(
                         model_name=model_name,
                         revision=revision,
                         code_revision=code_revision,
+                        cache_root=shared_cache_root,
                         device=device,
                         backend=backend,
                         dtype=dtype,
                         max_length=max_length,
                     )
-        load_finished = self._clock()
+                    load_finished = self._clock()
         after_load = self._sample_memory()
         self.model_load_seconds = _finite_duration(
             load_finished - load_started,
@@ -959,6 +1334,8 @@ class GTECrossEncoderScorer:
                 offline_mode=True,
                 telemetry_disabled=True,
                 dynamic_module_cache_isolated=True,
+                shared_execution_cache=True,
+                offline_preflight_passed=True,
                 score_transform=GTE_SCORE_TRANSFORM,
                 num_labels=self.num_labels,
                 unpad_inputs=self.unpad_inputs,

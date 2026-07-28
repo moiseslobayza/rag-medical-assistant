@@ -67,6 +67,8 @@ class GTERerankerConfiguration(RerankerConfiguration):
     offline_mode: bool
     telemetry_disabled: bool
     dynamic_module_cache_isolated: bool
+    shared_execution_cache: bool
+    offline_preflight_passed: bool
     score_transform: str
     num_labels: int
     unpad_inputs: bool
