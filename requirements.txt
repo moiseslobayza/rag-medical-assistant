@@ -2,7 +2,6 @@ pandas
 chromadb
 sentence-transformers
 transformers
-huggingface-hub
 sentencepiece
 accelerate
 torch

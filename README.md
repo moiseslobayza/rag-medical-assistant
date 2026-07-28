@@ -199,6 +199,7 @@ rag-medical-assistant/
 |   `-- test_service.py
 |-- main.py
 |-- requirements-dev.txt
+|-- requirements-experiments.txt
 |-- requirements.txt
 `-- README.md
 ```
@@ -234,6 +235,14 @@ Para ejecutar además los tests locales:
 
 ```bash
 python -m pip install -r requirements-dev.txt
+```
+
+Para ejecutar los experimentos de reranking y sus mediciones, instalar el
+conjunto experimental. Este archivo incluye las dependencias de runtime sin
+duplicarlas:
+
+```bash
+python -m pip install -r requirements-experiments.txt
 ```
 
 ## Ejecutar la CLI
