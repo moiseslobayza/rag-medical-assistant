@@ -10,6 +10,7 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -40,9 +41,15 @@ from experiments.semantic_reranking.gte import (
     GTE_MODEL_NAME,
     GTE_MODEL_REVISION,
     GTE_OFFLINE_PREFLIGHT_REQUESTS,
+    GTE_POSITION_IDS_LENGTH,
+    GTE_POSITION_IDS_MODULE_PATH,
+    GTE_POSITION_IDS_STRATEGY,
+    GTE_REMOTE_CONFIGURATION_MODULE,
+    GTE_REMOTE_MODELING_MODULE,
     GTE_SCORE_TRANSFORM,
     GTEOfflinePreflightError,
     GTECrossEncoderScorer,
+    GTEPositionIdsError,
     VerifiedSnapshot,
     _expected_cached_file,
     _isolated_execution_cache,
@@ -54,6 +61,7 @@ from experiments.semantic_reranking.gte import (
     _run_offline_preflight,
     _telemetry_disabled_environment,
     _validate_code_revision_contract,
+    _validate_or_repair_gte_position_ids,
     _validate_shared_cache_root,
     _verify_remote_python_manifest,
     _verify_snapshot,
@@ -88,6 +96,92 @@ OFFLINE_VARIABLES = {
 }
 
 
+class FakeTorchDevice:
+    def __init__(self, value: str) -> None:
+        self.type = value
+
+    def __str__(self) -> str:
+        return self.type
+
+
+class FakeTorchTensor:
+    def __init__(
+        self,
+        values: Sequence[int | float] | None,
+        *,
+        shape: tuple[int, ...],
+        dtype: object,
+        device: str | FakeTorchDevice = "cpu",
+    ) -> None:
+        self.values = tuple(values) if values is not None else None
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = (
+            device
+            if isinstance(device, FakeTorchDevice)
+            else FakeTorchDevice(device)
+        )
+
+    def to(self, *, dtype: object) -> "FakeTorchTensor":
+        converted = (
+            None
+            if self.values is None
+            else tuple(int(value) for value in self.values)
+        )
+        return FakeTorchTensor(
+            converted,
+            shape=self.shape,
+            dtype=dtype,
+            device=self.device,
+        )
+
+
+FAKE_TORCH = sys.modules["torch"]
+for _dtype_name in (
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "float32",
+    "bool",
+):
+    setattr(FAKE_TORCH, _dtype_name, f"torch.{_dtype_name}")
+FAKE_TORCH.long = FAKE_TORCH.int64
+FAKE_TORCH.Tensor = FakeTorchTensor
+FAKE_TORCH.arange = lambda length, device=None, dtype=None: FakeTorchTensor(
+    None if str(device) == "meta" else range(length),
+    shape=(length,),
+    dtype=dtype,
+    device=device or "cpu",
+)
+FAKE_TORCH.tensor = lambda values, dtype=None, device=None: FakeTorchTensor(
+    values,
+    shape=(len(values),),
+    dtype=dtype,
+    device=device or "cpu",
+)
+FAKE_TORCH.full = (
+    lambda shape, value, dtype=None, device=None: FakeTorchTensor(
+        [value] * shape[0],
+        shape=tuple(shape),
+        dtype=dtype,
+        device=device or "cpu",
+    )
+)
+FAKE_TORCH.equal = lambda left, right: (
+    left.values is not None
+    and right.values is not None
+    and left.shape == right.shape
+    and left.dtype == right.dtype
+    and left.values == right.values
+)
+
+
 class SequenceClock:
     def __init__(self, values: list[float]) -> None:
         self.values = iter(values)
@@ -113,32 +207,149 @@ class FakeAttention:
         self.use_memory_efficient_attention = uses_xformers
 
 
-class FakeInnerModel:
+class _FakeRemoteConfigBase:
     def __init__(
         self,
         *,
-        dtype: str = "torch.float32",
-        device: str = "cpu",
         num_labels: int = 1,
         unpad_inputs: bool = False,
         use_memory_efficient_attention: bool = False,
-        module_uses_xformers: bool = False,
+        max_position_embeddings: object = GTE_POSITION_IDS_LENGTH,
+    ) -> None:
+        self.architectures = ["NewForSequenceClassification"]
+        self.model_type = "new"
+        self.max_position_embeddings = max_position_embeddings
+        self.num_labels = num_labels
+        self.unpad_inputs = unpad_inputs
+        self.use_memory_efficient_attention = (
+            use_memory_efficient_attention
+        )
+
+
+FakeRemoteConfig = type(
+    "NewConfig",
+    (_FakeRemoteConfigBase,),
+    {"__module__": GTE_REMOTE_CONFIGURATION_MODULE},
+)
+
+
+class _FakeRemoteEmbeddingsBase:
+    def __init__(
+        self,
+        *,
+        position_ids: object | None = None,
+        persistent: bool = False,
+        sabotage_repair: bool = False,
+    ) -> None:
+        import torch
+
+        buffer = (
+            torch.arange(GTE_POSITION_IDS_LENGTH, dtype=torch.long)
+            if position_ids is None
+            else position_ids
+        )
+        self._buffers = {
+            "position_ids": buffer,
+            "untouched": torch.tensor([37], dtype=torch.long),
+        }
+        self._non_persistent_buffers_set = (
+            {"position_ids"} if not persistent else set()
+        )
+        self.position_ids = buffer
+        self.untouched = self._buffers["untouched"]
+        self.sabotage_repair = sabotage_repair
+
+    def register_buffer(
+        self,
+        name: str,
+        tensor: object,
+        *,
+        persistent: bool,
+    ) -> None:
+        import torch
+
+        replacement = (
+            torch.full(
+                (GTE_POSITION_IDS_LENGTH,),
+                99,
+                dtype=torch.long,
+            )
+            if self.sabotage_repair and name == "position_ids"
+            else tensor
+        )
+        self._buffers[name] = replacement
+        setattr(self, name, replacement)
+        if persistent:
+            self._non_persistent_buffers_set.discard(name)
+        else:
+            self._non_persistent_buffers_set.add(name)
+
+
+FakeRemoteEmbeddings = type(
+    "NewEmbeddings",
+    (_FakeRemoteEmbeddingsBase,),
+    {"__module__": GTE_REMOTE_MODELING_MODULE},
+)
+
+
+class _FakeRemoteNewModelBase:
+    def __init__(self, embeddings: object) -> None:
+        self.embeddings = embeddings
+
+
+FakeRemoteNewModel = type(
+    "NewModel",
+    (_FakeRemoteNewModelBase,),
+    {"__module__": GTE_REMOTE_MODELING_MODULE},
+)
+
+
+class _FakeRemoteSequenceClassifierBase:
+    def __init__(
+        self,
+        *,
+        dtype: str,
+        device: str,
+        config: object,
+        embeddings: object,
+        module_uses_xformers: bool,
+        embedding_candidate_count: int,
     ) -> None:
         self.dtype = dtype
         self.device = device
-        self.config = SimpleNamespace(
-            num_labels=num_labels,
-            unpad_inputs=unpad_inputs,
-            use_memory_efficient_attention=(
-                use_memory_efficient_attention
-            ),
-        )
+        self.config = config
+        self.new = FakeRemoteNewModel(embeddings)
         self._modules = [
             FakeAttention(uses_xformers=module_uses_xformers)
         ]
+        self._embedding_candidates = (
+            [embeddings] if embedding_candidate_count > 0 else []
+        )
+        for _ in range(max(0, embedding_candidate_count - 1)):
+            self._embedding_candidates.append(FakeRemoteEmbeddings())
 
     def modules(self):
         return iter(self._modules)
+
+    def named_modules(self, *, remove_duplicate: bool = True):
+        yield "", self
+        yield "new", self.new
+        if not self._embedding_candidates:
+            return
+        yield "new.embeddings", self._embedding_candidates[0]
+        seen = {id(self._embedding_candidates[0])}
+        for index, candidate in enumerate(self._embedding_candidates[1:], 1):
+            if remove_duplicate and id(candidate) in seen:
+                continue
+            seen.add(id(candidate))
+            yield f"duplicate_embeddings_{index}", candidate
+
+
+FakeRemoteSequenceClassifier = type(
+    "NewForSequenceClassification",
+    (_FakeRemoteSequenceClassifierBase,),
+    {"__module__": GTE_REMOTE_MODELING_MODULE},
+)
 
 
 class FakeCrossEncoder:
@@ -154,20 +365,36 @@ class FakeCrossEncoder:
         use_memory_efficient_attention: bool = False,
         module_uses_xformers: bool = False,
         activation: object | None = None,
+        position_ids: object | None = None,
+        position_ids_persistent: bool = False,
+        sabotage_position_ids_repair: bool = False,
+        max_position_embeddings: object = GTE_POSITION_IDS_LENGTH,
+        embedding_candidate_count: int = 1,
     ) -> None:
         self.backend = backend
         self.device = device
         self.num_labels = num_labels
         self.activation_fn = activation if activation is not None else Identity()
-        self.model = FakeInnerModel(
-            dtype=dtype,
-            device=device,
+        config = FakeRemoteConfig(
             num_labels=num_labels,
             unpad_inputs=unpad_inputs,
             use_memory_efficient_attention=(
                 use_memory_efficient_attention
             ),
+            max_position_embeddings=max_position_embeddings,
+        )
+        embeddings = FakeRemoteEmbeddings(
+            position_ids=position_ids,
+            persistent=position_ids_persistent,
+            sabotage_repair=sabotage_position_ids_repair,
+        )
+        self.model = FakeRemoteSequenceClassifier(
+            dtype=dtype,
+            device=device,
+            config=config,
+            embeddings=embeddings,
             module_uses_xformers=module_uses_xformers,
+            embedding_candidate_count=embedding_candidate_count,
         )
         self.responses = iter(responses)
         self.calls: list[dict[str, object]] = []
@@ -241,6 +468,7 @@ def _build_adapter(
     events: list[str] | None = None,
     captured_environment: dict[str, str | None] | None = None,
     captured_prefetch_environment: dict[str, str | None] | None = None,
+    dependency_versions: DependencyVersions = VERSIONS,
 ) -> tuple[
     GTECrossEncoderScorer,
     FakeCrossEncoder,
@@ -381,7 +609,7 @@ def _build_adapter(
         preflight_hash_reader=_pinned_preflight_hash,
         clock=SequenceClock(clock_values or [10.0, 12.0]),
         memory_reader=SequenceMemoryReader(samples),
-        version_reader=lambda: VERSIONS,
+        version_reader=lambda: dependency_versions,
         thread_reader=lambda: 6,
         xformers_presence_reader=lambda: xformers_present,
     )
@@ -453,6 +681,25 @@ def _seeded_cache_file_resolver(**kwargs: object) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _position_ids_integrity(
+    model: FakeCrossEncoder,
+    *,
+    transformers_version: str = "5.14.1",
+    model_name: str = GTE_MODEL_NAME,
+    revision: str = GTE_MODEL_REVISION,
+    code_repository: str = GTE_CODE_REPOSITORY,
+    code_revision: str = GTE_CODE_REVISION,
+):
+    return _validate_or_repair_gte_position_ids(
+        model,
+        model_name=model_name,
+        revision=revision,
+        code_repository=code_repository,
+        code_revision=code_revision,
+        transformers_version=transformers_version,
+    )
+
+
 def test_gte_pins_exact_repositories_revisions_allowlists_and_hashes() -> None:
     assert GTE_MODEL_NAME == "Alibaba-NLP/gte-multilingual-reranker-base"
     assert GTE_MODEL_REVISION == (
@@ -499,6 +746,17 @@ def test_gte_pins_exact_repositories_revisions_allowlists_and_hashes() -> None:
     }
     assert set(GTE_MODEL_FILE_SHA256) == set(GTE_MODEL_FILES)
     assert set(GTE_CODE_FILE_SHA256) == set(GTE_CODE_FILES)
+    assert GTE_POSITION_IDS_LENGTH == 8192
+    assert GTE_POSITION_IDS_MODULE_PATH == "model.new.embeddings"
+    assert GTE_POSITION_IDS_STRATEGY == (
+        "transformers_v5_nonpersistent_position_ids_reinitialization"
+    )
+    assert GTE_REMOTE_MODELING_MODULE.endswith(
+        f".{GTE_CODE_REVISION}.modeling"
+    )
+    assert GTE_REMOTE_CONFIGURATION_MODULE.endswith(
+        f".{GTE_CODE_REVISION}.configuration"
+    )
     assert all(
         re.fullmatch(r"[0-9a-f]{64}", digest)
         for digest in (
@@ -1522,6 +1780,345 @@ def test_default_loader_passes_dual_pin_identity_and_local_only(
             "dtype": fake_torch.float32,
         },
     )
+
+
+def test_correct_position_ids_v5_is_not_replaced() -> None:
+    model = FakeCrossEncoder([])
+    embeddings = model.model.new.embeddings
+    original = embeddings.position_ids
+    untouched = embeddings.untouched
+
+    integrity = _position_ids_integrity(model)
+
+    assert embeddings.position_ids is original
+    assert embeddings.untouched is untouched
+    assert integrity.validation_before is True
+    assert integrity.repair_required is False
+    assert integrity.repair_applied is False
+    assert integrity.validation_after is True
+
+
+def test_corrupt_position_ids_v5_is_rebuilt_without_other_changes() -> None:
+    corrupt = FAKE_TORCH.full(
+        (GTE_POSITION_IDS_LENGTH,),
+        4_915_690_930_176,
+        dtype=FAKE_TORCH.long,
+    )
+    model = FakeCrossEncoder([], position_ids=corrupt)
+    embeddings = model.model.new.embeddings
+    untouched = embeddings.untouched
+
+    integrity = _position_ids_integrity(model)
+
+    expected = FAKE_TORCH.arange(
+        GTE_POSITION_IDS_LENGTH,
+        device=embeddings.position_ids.device,
+        dtype=FAKE_TORCH.long,
+    )
+    assert embeddings.position_ids is not corrupt
+    assert FAKE_TORCH.equal(embeddings.position_ids, expected)
+    assert embeddings.untouched is untouched
+    assert "position_ids" in embeddings._non_persistent_buffers_set
+    assert integrity.validation_before is False
+    assert integrity.repair_required is True
+    assert integrity.repair_applied is True
+    assert integrity.validation_after is True
+
+
+def test_correct_position_ids_v4_is_not_replaced() -> None:
+    model = FakeCrossEncoder([])
+    original = model.model.new.embeddings.position_ids
+
+    integrity = _position_ids_integrity(
+        model,
+        transformers_version="4.39.1",
+    )
+
+    assert model.model.new.embeddings.position_ids is original
+    assert integrity.repair_required is False
+    assert integrity.repair_applied is False
+
+
+def test_corrupt_position_ids_v4_fails_without_repair() -> None:
+    corrupt = FAKE_TORCH.full(
+        (GTE_POSITION_IDS_LENGTH,),
+        99,
+        dtype=FAKE_TORCH.long,
+    )
+    model = FakeCrossEncoder([], position_ids=corrupt)
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="unexpected_position_ids_corruption_before_transformers_v5",
+    ):
+        _position_ids_integrity(
+            model,
+            transformers_version="4.39.1",
+        )
+
+    assert model.model.new.embeddings.position_ids is corrupt
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("buffer", "message"),
+    [
+        (
+            FakeTorchTensor(
+                range(GTE_POSITION_IDS_LENGTH),
+                shape=(1, GTE_POSITION_IDS_LENGTH),
+                dtype=FAKE_TORCH.long,
+            ),
+            "position_ids_shape_invalid",
+        ),
+        (
+            FakeTorchTensor(
+                range(GTE_POSITION_IDS_LENGTH - 1),
+                shape=(GTE_POSITION_IDS_LENGTH - 1,),
+                dtype=FAKE_TORCH.long,
+            ),
+            "position_ids_length_mismatch",
+        ),
+        (
+            FakeTorchTensor(
+                range(GTE_POSITION_IDS_LENGTH),
+                shape=(GTE_POSITION_IDS_LENGTH,),
+                dtype=FAKE_TORCH.float32,
+            ),
+            "position_ids_dtype_not_integer",
+        ),
+        (
+            FakeTorchTensor(
+                range(GTE_POSITION_IDS_LENGTH),
+                shape=(GTE_POSITION_IDS_LENGTH,),
+                dtype=FAKE_TORCH.bool,
+            ),
+            "position_ids_dtype_not_integer",
+        ),
+        (
+            FakeTorchTensor(
+                None,
+                shape=(GTE_POSITION_IDS_LENGTH,),
+                dtype=FAKE_TORCH.long,
+                device="meta",
+            ),
+            "position_ids_meta_device",
+        ),
+    ],
+)
+def test_incompatible_position_ids_fails_closed(
+    buffer: FakeTorchTensor,
+    message: str,
+) -> None:
+    model = FakeCrossEncoder([], position_ids=buffer)
+
+    with pytest.raises(GTEPositionIdsError, match=message):
+        _position_ids_integrity(model)
+
+    assert model.model.new.embeddings.position_ids is buffer
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    "length",
+    [True, 0, -1, GTE_POSITION_IDS_LENGTH - 1],
+)
+def test_invalid_configured_position_ids_length_fails_closed(
+    length: object,
+) -> None:
+    model = FakeCrossEncoder([], max_position_embeddings=length)
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="max_position_embeddings_invalid",
+    ):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("candidate_count", "message"),
+    [
+        (0, "embeddings_candidate_missing"),
+        (2, "embeddings_candidates_multiple"),
+    ],
+)
+def test_zero_or_multiple_remote_embedding_candidates_fail_closed(
+    candidate_count: int,
+    message: str,
+) -> None:
+    model = FakeCrossEncoder(
+        [],
+        embedding_candidate_count=candidate_count,
+    )
+
+    with pytest.raises(GTEPositionIdsError, match=message):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+def test_aliased_remote_embedding_candidate_fails_closed() -> None:
+    model = FakeCrossEncoder([])
+    embeddings = model.model.new.embeddings
+    model.model._embedding_candidates.append(embeddings)
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="embeddings_candidates_multiple",
+    ):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("missing", "position_ids_buffer_missing"),
+        ("persistent", "position_ids_buffer_is_persistent"),
+        ("alias", "position_ids_buffer_alias_mismatch"),
+    ],
+)
+def test_position_ids_must_be_the_direct_nonpersistent_buffer(
+    mutation: str,
+    message: str,
+) -> None:
+    model = FakeCrossEncoder([])
+    embeddings = model.model.new.embeddings
+    if mutation == "missing":
+        del embeddings._buffers["position_ids"]
+    elif mutation == "persistent":
+        embeddings._non_persistent_buffers_set.remove("position_ids")
+    else:
+        embeddings.position_ids = FAKE_TORCH.arange(
+            GTE_POSITION_IDS_LENGTH,
+            dtype=FAKE_TORCH.long,
+        )
+
+    with pytest.raises(GTEPositionIdsError, match=message):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+@pytest.mark.parametrize(
+    ("override", "value", "message"),
+    [
+        ("model_name", "other/model", "model_pin_mismatch"),
+        ("revision", "0" * 40, "model_revision_pin_mismatch"),
+        (
+            "code_repository",
+            "other/code",
+            "code_repository_pin_mismatch",
+        ),
+        ("code_revision", "f" * 40, "code_revision_pin_mismatch"),
+    ],
+)
+def test_position_ids_guard_rejects_wrong_pinned_identity(
+    override: str,
+    value: str,
+    message: str,
+) -> None:
+    model = FakeCrossEncoder([])
+    arguments = {
+        "model_name": GTE_MODEL_NAME,
+        "revision": GTE_MODEL_REVISION,
+        "code_repository": GTE_CODE_REPOSITORY,
+        "code_revision": GTE_CODE_REVISION,
+    }
+    arguments[override] = value
+
+    with pytest.raises(GTEPositionIdsError, match=message):
+        _position_ids_integrity(model, **arguments)
+
+    assert model.calls == []
+
+
+def test_position_ids_guard_rejects_unexpected_remote_class() -> None:
+    model = FakeCrossEncoder([])
+    model.model = SimpleNamespace(config=model.config)
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="sequence_classifier_class_mismatch",
+    ):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+def test_position_ids_post_repair_validation_is_mandatory() -> None:
+    corrupt = FAKE_TORCH.full(
+        (GTE_POSITION_IDS_LENGTH,),
+        99,
+        dtype=FAKE_TORCH.long,
+    )
+    model = FakeCrossEncoder(
+        [],
+        position_ids=corrupt,
+        sabotage_position_ids_repair=True,
+    )
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="position_ids_post_repair_validation_failed",
+    ):
+        _position_ids_integrity(model)
+
+    assert model.calls == []
+
+
+def test_score_revalidates_position_ids_before_predict() -> None:
+    adapter, model, _, _, _ = _build_adapter(responses=[[0.5]])
+    model.model.new.embeddings.register_buffer(
+        "position_ids",
+        FAKE_TORCH.full(
+            (GTE_POSITION_IDS_LENGTH,),
+            99,
+            dtype=FAKE_TORCH.long,
+        ),
+        persistent=False,
+    )
+
+    with pytest.raises(
+        GTEPositionIdsError,
+        match="position_ids_invalid_before_inference",
+    ):
+        adapter.score([("consulta", "documento")])
+
+    assert model.calls == []
+
+
+def test_position_ids_repair_metadata_is_exact_and_serializable() -> None:
+    corrupt = FAKE_TORCH.full(
+        (GTE_POSITION_IDS_LENGTH,),
+        99,
+        dtype=FAKE_TORCH.long,
+    )
+    adapter, _, _, _, _ = _build_adapter(
+        model=FakeCrossEncoder([], position_ids=corrupt)
+    )
+
+    configuration = adapter.report().configuration
+    serialized = asdict(configuration)
+    expected = {
+        "transformers_version": "5.14.1",
+        "position_ids_validation_before": False,
+        "position_ids_repair_required": True,
+        "position_ids_repair_applied": True,
+        "position_ids_validation_after": True,
+        "position_ids_length": GTE_POSITION_IDS_LENGTH,
+        "position_ids_dtype": "torch.int64",
+        "position_ids_device": "cpu",
+        "position_ids_module_path": GTE_POSITION_IDS_MODULE_PATH,
+        "position_ids_repair_strategy": GTE_POSITION_IDS_STRATEGY,
+    }
+
+    assert {
+        key: serialized[key] for key in expected
+    } == expected
 
 
 @pytest.mark.parametrize(

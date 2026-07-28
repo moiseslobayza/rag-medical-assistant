@@ -75,6 +75,16 @@ class GTERerankerConfiguration(RerankerConfiguration):
     use_memory_efficient_attention: bool
     xformers_present: bool
     xformers_used: bool
+    transformers_version: str
+    position_ids_validation_before: bool
+    position_ids_repair_required: bool
+    position_ids_repair_applied: bool
+    position_ids_validation_after: bool
+    position_ids_length: int
+    position_ids_dtype: str
+    position_ids_device: str
+    position_ids_module_path: str
+    position_ids_repair_strategy: str
 
 
 @dataclass(frozen=True)

@@ -51,6 +51,19 @@ GTE_DTYPE = "float32"
 GTE_MAX_LENGTH = 512
 GTE_BATCH_SIZE = 8
 GTE_SCORE_TRANSFORM = "identity_raw_logit"
+GTE_POSITION_IDS_LENGTH = 8192
+GTE_POSITION_IDS_MODULE_PATH = "model.new.embeddings"
+GTE_POSITION_IDS_STRATEGY = (
+    "transformers_v5_nonpersistent_position_ids_reinitialization"
+)
+GTE_REMOTE_MODELING_MODULE = (
+    "transformers_modules.Alibaba_hyphen_NLP.new_hyphen_impl."
+    f"{GTE_CODE_REVISION}.modeling"
+)
+GTE_REMOTE_CONFIGURATION_MODULE = (
+    "transformers_modules.Alibaba_hyphen_NLP.new_hyphen_impl."
+    f"{GTE_CODE_REVISION}.configuration"
+)
 
 GTE_MODEL_FILES = (
     "model.safetensors",
@@ -161,6 +174,27 @@ class OfflineCacheRequest:
     expected_sha256: str
 
 
+@dataclass(frozen=True)
+class GTEPositionIdsIntegrity:
+    validation_before: bool
+    repair_required: bool
+    repair_applied: bool
+    validation_after: bool
+    length: int
+    dtype: str
+    device: str
+    module_path: str
+    strategy: str
+
+
+@dataclass(frozen=True)
+class _GTEPositionIdsLocation:
+    module: object
+    buffer: object
+    length: int
+    values_valid: bool
+
+
 class GTEOfflinePreflightError(RuntimeError):
     """Structured fail-closed error without exposing file contents."""
 
@@ -186,6 +220,16 @@ class GTEOfflinePreflightError(RuntimeError):
             f"reason={reason}, stage={stage}, "
             f"repository={repository}, file={filename}, "
             f"revision={revision}, cache_root={safe_cache_root}."
+        )
+
+
+class GTEPositionIdsError(RuntimeError):
+    """Fail-closed validation error without logging buffer contents."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(
+            f"Pinned GTE position_ids validation failed: {reason}."
         )
 
 
@@ -886,6 +930,275 @@ def _loaded_config(model: object) -> object:
     return config
 
 
+def _transformers_major_version(version: str | None) -> int:
+    if not isinstance(version, str):
+        raise GTEPositionIdsError("transformers_version_missing")
+    match = re.match(r"^\s*(\d+)(?:\.|$)", version)
+    if match is None:
+        raise GTEPositionIdsError("transformers_version_invalid")
+    return int(match.group(1))
+
+
+def _validate_position_ids_pins(
+    *,
+    model_name: str,
+    revision: str,
+    code_repository: str,
+    code_revision: str,
+) -> None:
+    pinned = {
+        "model": (model_name, GTE_MODEL_NAME),
+        "model_revision": (revision, GTE_MODEL_REVISION),
+        "code_repository": (code_repository, GTE_CODE_REPOSITORY),
+        "code_revision": (code_revision, GTE_CODE_REVISION),
+    }
+    for label, (observed, expected) in pinned.items():
+        if observed != expected:
+            raise GTEPositionIdsError(f"{label}_pin_mismatch")
+
+
+def _require_remote_class(
+    candidate: object,
+    *,
+    class_name: str,
+    module_name: str,
+    reason: str,
+) -> None:
+    candidate_type = type(candidate)
+    if (
+        candidate_type.__name__ != class_name
+        or candidate_type.__module__ != module_name
+    ):
+        raise GTEPositionIdsError(reason)
+
+
+def _integer_torch_dtypes(torch: object) -> set[object]:
+    names = (
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+    )
+    return {
+        value
+        for name in names
+        if (value := getattr(torch, name, None)) is not None
+    }
+
+
+def _locate_and_validate_gte_position_ids(
+    cross_encoder: object,
+) -> _GTEPositionIdsLocation:
+    import torch
+
+    model = getattr(cross_encoder, "model", None)
+    _require_remote_class(
+        model,
+        class_name="NewForSequenceClassification",
+        module_name=GTE_REMOTE_MODELING_MODULE,
+        reason="sequence_classifier_class_mismatch",
+    )
+    config = getattr(model, "config", None)
+    _require_remote_class(
+        config,
+        class_name="NewConfig",
+        module_name=GTE_REMOTE_CONFIGURATION_MODULE,
+        reason="config_class_mismatch",
+    )
+    if getattr(cross_encoder, "config", None) is not config:
+        raise GTEPositionIdsError("cross_encoder_config_mismatch")
+    if tuple(getattr(config, "architectures", ())) != (
+        "NewForSequenceClassification",
+    ):
+        raise GTEPositionIdsError("config_architecture_mismatch")
+    if getattr(config, "model_type", None) != "new":
+        raise GTEPositionIdsError("config_model_type_mismatch")
+
+    length = getattr(config, "max_position_embeddings", None)
+    if (
+        isinstance(length, bool)
+        or not isinstance(length, int)
+        or length <= 0
+        or length != GTE_POSITION_IDS_LENGTH
+    ):
+        raise GTEPositionIdsError("max_position_embeddings_invalid")
+
+    base_model = getattr(model, "new", None)
+    _require_remote_class(
+        base_model,
+        class_name="NewModel",
+        module_name=GTE_REMOTE_MODELING_MODULE,
+        reason="base_model_class_mismatch",
+    )
+    direct_embeddings = getattr(base_model, "embeddings", None)
+    _require_remote_class(
+        direct_embeddings,
+        class_name="NewEmbeddings",
+        module_name=GTE_REMOTE_MODELING_MODULE,
+        reason="embeddings_class_mismatch",
+    )
+
+    named_modules = getattr(model, "named_modules", None)
+    if not callable(named_modules):
+        raise GTEPositionIdsError("named_modules_unavailable")
+    try:
+        modules = tuple(named_modules(remove_duplicate=False))
+    except Exception as error:
+        raise GTEPositionIdsError("named_modules_invalid") from error
+    embeddings_class = type(direct_embeddings)
+    candidates = tuple(
+        (path, module)
+        for path, module in modules
+        if type(module) is embeddings_class
+    )
+    if not candidates:
+        raise GTEPositionIdsError("embeddings_candidate_missing")
+    if len(candidates) != 1:
+        raise GTEPositionIdsError("embeddings_candidates_multiple")
+    module_path, embeddings = candidates[0]
+    if (
+        module_path != "new.embeddings"
+        or embeddings is not direct_embeddings
+    ):
+        raise GTEPositionIdsError("embeddings_structural_path_mismatch")
+
+    buffers = getattr(embeddings, "_buffers", None)
+    if not isinstance(buffers, Mapping) or "position_ids" not in buffers:
+        raise GTEPositionIdsError("position_ids_buffer_missing")
+    buffer = buffers["position_ids"]
+    if getattr(embeddings, "position_ids", None) is not buffer:
+        raise GTEPositionIdsError("position_ids_buffer_alias_mismatch")
+    non_persistent = getattr(
+        embeddings,
+        "_non_persistent_buffers_set",
+        None,
+    )
+    if (
+        not isinstance(non_persistent, set)
+        or "position_ids" not in non_persistent
+    ):
+        raise GTEPositionIdsError("position_ids_buffer_is_persistent")
+    if not isinstance(buffer, torch.Tensor):
+        raise GTEPositionIdsError("position_ids_not_tensor")
+    if buffer.ndim != 1:
+        raise GTEPositionIdsError("position_ids_shape_invalid")
+    if tuple(buffer.shape) != (length,):
+        raise GTEPositionIdsError("position_ids_length_mismatch")
+    if buffer.dtype not in _integer_torch_dtypes(torch):
+        raise GTEPositionIdsError("position_ids_dtype_not_integer")
+    if buffer.device.type == "meta":
+        raise GTEPositionIdsError("position_ids_meta_device")
+    if buffer.device.type != GTE_DEVICE:
+        raise GTEPositionIdsError("position_ids_device_mismatch")
+
+    expected = torch.arange(
+        length,
+        device=buffer.device,
+        dtype=torch.long,
+    )
+    values_valid = torch.equal(buffer.to(dtype=torch.long), expected)
+    return _GTEPositionIdsLocation(
+        module=embeddings,
+        buffer=buffer,
+        length=length,
+        values_valid=values_valid,
+    )
+
+
+def _validate_or_repair_gte_position_ids(
+    cross_encoder: object,
+    *,
+    model_name: str,
+    revision: str,
+    code_repository: str,
+    code_revision: str,
+    transformers_version: str | None,
+) -> GTEPositionIdsIntegrity:
+    """Repair only the known Transformers v5 nonpersistent-buffer defect."""
+
+    import torch
+
+    _validate_position_ids_pins(
+        model_name=model_name,
+        revision=revision,
+        code_repository=code_repository,
+        code_revision=code_revision,
+    )
+    transformers_major = _transformers_major_version(
+        transformers_version
+    )
+    before = _locate_and_validate_gte_position_ids(cross_encoder)
+    repair_required = not before.values_valid
+    repair_applied = False
+
+    if repair_required:
+        if transformers_major < 5:
+            raise GTEPositionIdsError(
+                "unexpected_position_ids_corruption_before_transformers_v5"
+            )
+        replacement = torch.arange(
+            before.length,
+            device=before.buffer.device,
+            dtype=torch.long,
+        )
+        register_buffer = getattr(before.module, "register_buffer", None)
+        if not callable(register_buffer):
+            raise GTEPositionIdsError("position_ids_repair_unavailable")
+        try:
+            register_buffer(
+                "position_ids",
+                replacement,
+                persistent=False,
+            )
+        except Exception as error:
+            raise GTEPositionIdsError(
+                "position_ids_repair_failed"
+            ) from error
+        repair_applied = True
+
+    after = _locate_and_validate_gte_position_ids(cross_encoder)
+    if not after.values_valid:
+        raise GTEPositionIdsError(
+            "position_ids_post_repair_validation_failed"
+        )
+    return GTEPositionIdsIntegrity(
+        validation_before=before.values_valid,
+        repair_required=repair_required,
+        repair_applied=repair_applied,
+        validation_after=after.values_valid,
+        length=after.length,
+        dtype=str(after.buffer.dtype),
+        device=str(after.buffer.device),
+        module_path=GTE_POSITION_IDS_MODULE_PATH,
+        strategy=GTE_POSITION_IDS_STRATEGY,
+    )
+
+
+def _require_valid_gte_position_ids(
+    cross_encoder: object,
+    *,
+    model_name: str,
+    revision: str,
+    code_repository: str,
+    code_revision: str,
+    transformers_version: str | None,
+) -> None:
+    _validate_position_ids_pins(
+        model_name=model_name,
+        revision=revision,
+        code_repository=code_repository,
+        code_revision=code_revision,
+    )
+    _transformers_major_version(transformers_version)
+    location = _locate_and_validate_gte_position_ids(cross_encoder)
+    if not location.values_valid:
+        raise GTEPositionIdsError("position_ids_invalid_before_inference")
+
+
 def _loaded_num_labels(model: object, config: object) -> int:
     value = getattr(model, "num_labels", None)
     if value is None:
@@ -1051,6 +1364,7 @@ class GTECrossEncoderScorer:
         create_execution_cache = (
             execution_cache_factory or _isolated_execution_cache
         )
+        read_versions = version_reader or _read_dependency_versions
         with _telemetry_disabled_environment():
             with create_execution_cache() as requested_cache_root:
                 cache_root = Path(requested_cache_root).resolve()
@@ -1164,6 +1478,19 @@ class GTECrossEncoderScorer:
                         dtype=dtype,
                         max_length=max_length,
                     )
+                    dependency_versions = read_versions()
+                    transformers_version = dependency_versions.transformers
+                    self.position_ids_integrity = (
+                        _validate_or_repair_gte_position_ids(
+                            self.model,
+                            model_name=model_name,
+                            revision=revision,
+                            code_repository=code_repository,
+                            code_revision=code_revision,
+                            transformers_version=transformers_version,
+                        )
+                    )
+                    self.transformers_version = transformers_version
                     load_finished = self._clock()
         after_load = self._sample_memory()
         self.model_load_seconds = _finite_duration(
@@ -1228,8 +1555,7 @@ class GTECrossEncoderScorer:
         self.xformers_present = xformers_present
         self.xformers_used = xformers_used
 
-        read_versions = version_reader or _read_dependency_versions
-        self.dependency_versions = read_versions()
+        self.dependency_versions = dependency_versions
         read_threads = thread_reader or _read_cpu_threads
         self.cpu_threads = _validate_positive_integer(
             read_threads(),
@@ -1258,6 +1584,14 @@ class GTECrossEncoderScorer:
         ordered_pairs = list(pairs)
         if not ordered_pairs:
             return []
+        _require_valid_gte_position_ids(
+            self.model,
+            model_name=self.model_name,
+            revision=self.revision,
+            code_repository=self.code_repository,
+            code_revision=self.code_revision,
+            transformers_version=self.transformers_version,
+        )
         self._activation_validator(self.model)
         if _xformers_effectively_used(self.model):
             raise ValueError("GTE must not use xformers during scoring.")
@@ -1344,6 +1678,28 @@ class GTECrossEncoderScorer:
                 ),
                 xformers_present=self.xformers_present,
                 xformers_used=self.xformers_used,
+                transformers_version=self.transformers_version,
+                position_ids_validation_before=(
+                    self.position_ids_integrity.validation_before
+                ),
+                position_ids_repair_required=(
+                    self.position_ids_integrity.repair_required
+                ),
+                position_ids_repair_applied=(
+                    self.position_ids_integrity.repair_applied
+                ),
+                position_ids_validation_after=(
+                    self.position_ids_integrity.validation_after
+                ),
+                position_ids_length=self.position_ids_integrity.length,
+                position_ids_dtype=self.position_ids_integrity.dtype,
+                position_ids_device=self.position_ids_integrity.device,
+                position_ids_module_path=(
+                    self.position_ids_integrity.module_path
+                ),
+                position_ids_repair_strategy=(
+                    self.position_ids_integrity.strategy
+                ),
             ),
             measurements=RerankerMeasurements(
                 model_load_seconds=self.model_load_seconds,
