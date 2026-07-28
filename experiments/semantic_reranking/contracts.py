@@ -43,6 +43,39 @@ class RerankerConfiguration:
 
 
 @dataclass(frozen=True)
+class SnapshotFileIntegrity:
+    path: str
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class GTERerankerConfiguration(RerankerConfiguration):
+    model_repository: str
+    code_repository: str
+    code_revision: str
+    model_remote_python_files: tuple[str, ...]
+    code_remote_python_files: tuple[str, ...]
+    model_allowed_files: tuple[str, ...]
+    code_allowed_files: tuple[str, ...]
+    model_files: tuple[SnapshotFileIntegrity, ...]
+    code_files: tuple[SnapshotFileIntegrity, ...]
+    model_snapshot_bytes: int
+    code_snapshot_bytes: int
+    trust_remote_code: bool
+    local_files_only: bool
+    offline_mode: bool
+    telemetry_disabled: bool
+    dynamic_module_cache_isolated: bool
+    score_transform: str
+    num_labels: int
+    unpad_inputs: bool
+    use_memory_efficient_attention: bool
+    xformers_present: bool
+    xformers_used: bool
+
+
+@dataclass(frozen=True)
 class RerankerMeasurements:
     model_load_seconds: float
     first_query_latency_seconds: float | None
@@ -64,6 +97,28 @@ class RerankerReport:
 
 class RerankerReportProvider(Protocol):
     def report(self) -> RerankerReport: ...
+
+
+@dataclass(frozen=True)
+class SmokePairResult:
+    pair_index: int
+    query: str
+    document: str
+    score: float
+
+
+@dataclass(frozen=True)
+class RerankerSmokeRun:
+    schema_version: str
+    mode: str
+    scorer_name: str
+    pair_count: int
+    pairs: list[SmokePairResult]
+    reranker: RerankerConfiguration
+    measurements: RerankerMeasurements
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)

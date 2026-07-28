@@ -12,7 +12,14 @@ if __package__ in {None, ""}:
 
 from experiments.semantic_reranking.contracts import (
     CandidateScorer,
+    RerankerSmokeRun,
     SemanticRerankingRun,
+)
+from experiments.semantic_reranking.gte import (
+    GTE_CODE_REPOSITORY,
+    GTE_CODE_REVISION,
+    GTE_MODEL_NAME,
+    GTE_MODEL_REVISION,
 )
 from experiments.semantic_reranking.huggingface import (
     DEFAULT_BATCH_SIZE,
@@ -35,6 +42,11 @@ from src.config import DEFAULT_RAG_CONFIG
 ScorerFactory = Callable[..., CandidateScorer]
 ExperimentRunner = Callable[..., SemanticRerankingRun]
 ArtifactSaver = Callable[[SemanticRerankingRun, str | Path], Path]
+SmokeRunner = Callable[..., RerankerSmokeRun]
+SmokeSaver = Callable[[RerankerSmokeRun, str | Path], Path]
+
+SCORER_MINILM = "minilm"
+SCORER_GTE = "gte"
 
 
 def _positive_integer(value: str) -> int:
@@ -55,19 +67,27 @@ def build_argument_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument(
+        "--scorer",
+        choices=(SCORER_MINILM, SCORER_GTE),
+        default=SCORER_MINILM,
+        help="Pinned scorer adapter to load (default: minilm).",
+    )
+    parser.add_argument(
         "--embedding-model",
         default=DEFAULT_RAG_CONFIG.embedding_model,
         help="Exact embedding model used to construct the Chroma baseline.",
     )
     parser.add_argument(
         "--reranker-model",
-        choices=(MINILM_MODEL_NAME,),
-        default=MINILM_MODEL_NAME,
+        choices=(MINILM_MODEL_NAME, GTE_MODEL_NAME),
+        default=None,
+        help="Optional explicit model pin; must match --scorer.",
     )
     parser.add_argument(
         "--reranker-revision",
-        choices=(MINILM_MODEL_REVISION,),
-        default=MINILM_MODEL_REVISION,
+        choices=(MINILM_MODEL_REVISION, GTE_MODEL_REVISION),
+        default=None,
+        help="Optional explicit model commit; must match --scorer.",
     )
     parser.add_argument(
         "--device",
@@ -121,7 +141,62 @@ def build_argument_parser() -> argparse.ArgumentParser:
         required=True,
         help="Destination for the paired JSON artifact.",
     )
+    parser.add_argument(
+        "--smoke-only",
+        action="store_true",
+        help=(
+            "Load the selected scorer and score fixed pairs without reading "
+            "the benchmark dataset, knowledge base, or retrieval index."
+        ),
+    )
     return parser
+
+
+def _pinned_scorer_selection(
+    *,
+    scorer: str,
+    requested_model: str | None,
+    requested_revision: str | None,
+) -> tuple[str, str]:
+    if scorer == SCORER_MINILM:
+        expected_model = MINILM_MODEL_NAME
+        expected_revision = MINILM_MODEL_REVISION
+    elif scorer == SCORER_GTE:
+        expected_model = GTE_MODEL_NAME
+        expected_revision = GTE_MODEL_REVISION
+    else:
+        raise ValueError(f"Unsupported scorer: {scorer}")
+
+    if requested_model is not None and requested_model != expected_model:
+        raise ValueError(
+            f"--reranker-model must match --scorer {scorer}: "
+            f"{expected_model}"
+        )
+    if (
+        requested_revision is not None
+        and requested_revision != expected_revision
+    ):
+        raise ValueError(
+            f"--reranker-revision must match --scorer {scorer}: "
+            f"{expected_revision}"
+        )
+    return expected_model, expected_revision
+
+
+def _default_scorer_factory(scorer: str) -> ScorerFactory:
+    if scorer == SCORER_MINILM:
+        from experiments.semantic_reranking.huggingface import (
+            MiniLMCrossEncoderScorer,
+        )
+
+        return MiniLMCrossEncoderScorer
+    if scorer == SCORER_GTE:
+        from experiments.semantic_reranking.gte import (
+            GTECrossEncoderScorer,
+        )
+
+        return GTECrossEncoderScorer
+    raise ValueError(f"Unsupported scorer: {scorer}")
 
 
 def main(
@@ -131,31 +206,76 @@ def main(
     retriever_factory: RetrieverFactory | None = None,
     experiment_runner: ExperimentRunner | None = None,
     artifact_saver: ArtifactSaver | None = None,
+    smoke_runner: SmokeRunner | None = None,
+    smoke_saver: SmokeSaver | None = None,
 ) -> int:
-    arguments = build_argument_parser().parse_args(argv)
-    if scorer_factory is None:
-        from experiments.semantic_reranking.huggingface import (
-            MiniLMCrossEncoderScorer,
+    parser = build_argument_parser()
+    arguments = parser.parse_args(argv)
+    try:
+        model_name, model_revision = _pinned_scorer_selection(
+            scorer=arguments.scorer,
+            requested_model=arguments.reranker_model,
+            requested_revision=arguments.reranker_revision,
         )
+    except ValueError as error:
+        parser.error(str(error))
 
-        scorer_factory = MiniLMCrossEncoderScorer
+    if scorer_factory is None:
+        scorer_factory = _default_scorer_factory(arguments.scorer)
 
-    scorer = scorer_factory(
-        model_name=arguments.reranker_model,
-        revision=arguments.reranker_revision,
-        device=arguments.device,
-        backend=arguments.backend,
-        dtype=arguments.dtype,
-        max_length=arguments.max_length,
-        batch_size=arguments.batch_size,
-    )
+    scorer_arguments: dict[str, object] = {
+        "model_name": model_name,
+        "revision": model_revision,
+        "device": arguments.device,
+        "backend": arguments.backend,
+        "dtype": arguments.dtype,
+        "max_length": arguments.max_length,
+        "batch_size": arguments.batch_size,
+    }
+    if arguments.scorer == SCORER_GTE:
+        scorer_arguments.update(
+            {
+                "code_repository": GTE_CODE_REPOSITORY,
+                "code_revision": GTE_CODE_REVISION,
+            }
+        )
+    scorer = scorer_factory(**scorer_arguments)
+
+    if arguments.smoke_only:
+        if smoke_runner is None:
+            from experiments.semantic_reranking.smoke import (
+                run_reranker_smoke,
+            )
+
+            smoke_runner = run_reranker_smoke
+        if smoke_saver is None:
+            from experiments.semantic_reranking.smoke import (
+                save_reranker_smoke_run,
+            )
+
+            smoke_saver = save_reranker_smoke_run
+        smoke_run = smoke_runner(
+            scorer_name=model_name,
+            scorer=scorer,
+        )
+        written_path = smoke_saver(smoke_run, arguments.output)
+        print(
+            "Semantic reranker smoke completed: "
+            f"scorer={arguments.scorer}, "
+            f"model={model_name}, "
+            f"revision={model_revision}, "
+            f"pairs={smoke_run.pair_count}"
+        )
+        print(f"Saved: {written_path}")
+        return 0
+
     run_experiment = experiment_runner or run_semantic_reranking_experiment
     save_artifact = artifact_saver or save_semantic_reranking_run
     run = run_experiment(
         dataset_path=arguments.dataset,
         knowledge_base_path=arguments.knowledge_base,
         embedding_model=arguments.embedding_model,
-        scorer_name=arguments.reranker_model,
+        scorer_name=model_name,
         scorer=scorer,
         split=arguments.split,
         candidate_top_k=CANDIDATE_TOP_K,
@@ -165,7 +285,7 @@ def main(
     print(
         "Semantic reranking experiment completed: "
         f"scorer={run.metadata.scorer_name}, "
-        f"revision={arguments.reranker_revision}, "
+        f"revision={model_revision}, "
         f"split={run.metadata.selected_split}, "
         f"top_k={run.metadata.effective_top_k}/"
         f"{run.metadata.requested_top_k}"
