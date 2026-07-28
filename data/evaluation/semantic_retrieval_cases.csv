@@ -10,3 +10,9 @@ sem_previous_studies_001,"¿Conviene llevar análisis e informes que ya tengo?",
 sem_appointment_confirmation_001,"¿Cómo aviso que finalmente voy a asistir a la cita?",faq_como_confirmo_mi_turno,appointment_confirmation,,true,test
 sem_invoice_001,"¿Me pueden emitir un comprobante por la atención?",faq_entregan_factura,invoice,,true,dev
 sem_appointment_cancellation_001,"No voy a poder asistir y quiero dar de baja el turno, ¿cómo aviso?",faq_como_hago_para_cancelar_un_turno,appointment_cancellation,appointment_cancellation_rescheduling,true,test
+sem_appointment_rescheduling_002,"Quiero mover mi turno para otra fecha, ¿cómo puedo hacerlo?",faq_puedo_reprogramar_mi_turno,appointment_rescheduling,appointment_cancellation_rescheduling,true,dev
+sem_appointment_rescheduling_003,"¿Se puede modificar la fecha de una cita que ya reservé?",faq_puedo_reprogramar_mi_turno,appointment_rescheduling,appointment_cancellation_rescheduling,true,dev
+sem_appointment_rescheduling_004,"El horario que me asignaron ya no me sirve, ¿puedo cambiarlo?",faq_puedo_reprogramar_mi_turno,appointment_rescheduling,appointment_cancellation_rescheduling,true,dev
+sem_appointment_cancellation_002,"Reservé una consulta por error, ¿cómo puedo anularla?",faq_como_hago_para_cancelar_un_turno,appointment_cancellation,appointment_cancellation_rescheduling,true,dev
+sem_appointment_cancellation_003,"Finalmente no podré ir a la cita, ¿por qué medio aviso la cancelación?",faq_como_hago_para_cancelar_un_turno,appointment_cancellation,appointment_cancellation_rescheduling,true,dev
+sem_appointment_cancellation_004,"Quiero liberar el turno que tengo agendado, ¿qué datos debo enviar?",faq_como_hago_para_cancelar_un_turno,appointment_cancellation,appointment_cancellation_rescheduling,true,dev

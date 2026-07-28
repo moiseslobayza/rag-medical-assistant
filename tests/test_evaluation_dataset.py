@@ -4,6 +4,7 @@ import csv
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,50 @@ NOTEBOOK_CASES = [
         "¿Entregan factura?",
     ),
 ]
+EXPECTED_TEST_CASES = {
+    "sem_appointment_rescheduling_001": (
+        "Necesito cambiar la fecha de mi cita, ¿qué hago?",
+        "faq_puedo_reprogramar_mi_turno",
+        "appointment_rescheduling",
+        "appointment_cancellation_rescheduling",
+        True,
+    ),
+    "sem_emergency_care_001": (
+        "Tengo una emergencia, ¿me pueden atender ahora?",
+        "faq_atienden_urgencias",
+        "emergency_care",
+        None,
+        True,
+    ),
+    "sem_study_results_001": (
+        "¿Puedo mandar mis análisis por WhatsApp para que los revisen?",
+        "faq_puedo_consultar_resultados_de_estudios_por_whatsapp",
+        "study_results",
+        None,
+        True,
+    ),
+    "sem_late_arrival_001": (
+        "¿Qué sucede si aparezco después de la hora acordada?",
+        "faq_que_pasa_si_llego_tarde_al_turno",
+        "late_arrival",
+        None,
+        True,
+    ),
+    "sem_appointment_confirmation_001": (
+        "¿Cómo aviso que finalmente voy a asistir a la cita?",
+        "faq_como_confirmo_mi_turno",
+        "appointment_confirmation",
+        None,
+        True,
+    ),
+    "sem_appointment_cancellation_001": (
+        "No voy a poder asistir y quiero dar de baja el turno, ¿cómo aviso?",
+        "faq_como_hago_para_cancelar_un_turno",
+        "appointment_cancellation",
+        "appointment_cancellation_rescheduling",
+        True,
+    ),
+}
 VALID_ROW = {
     "case_id": "semantic_case_001",
     "query": "¿Puedo cambiar mi turno?",
@@ -106,7 +151,7 @@ def load_cases(path: Path = DATASET_PATH) -> list[SemanticEvaluationCase]:
 def test_versioned_dataset_migrates_notebook_cases_in_order() -> None:
     cases = load_cases()
 
-    assert len(cases) == 11
+    assert len(cases) == 17
     assert [
         (case.query, case.expected_faq_id) for case in cases[:10]
     ] == [
@@ -131,11 +176,30 @@ def test_versioned_dataset_has_expected_schema_and_current_coverage() -> None:
     assert len(available_faq_ids) == 20
     assert len(covered_faq_ids) == 11
     assert covered_faq_ids <= available_faq_ids
-    assert {case.split for case in cases} == {"dev", "test"}
+    assert Counter(case.split for case in cases) == Counter(dev=11, test=6)
+    assert len({case.intent for case in cases}) == 11
     assert all(case.answerable for case in cases)
 
 
-def test_cancellation_rescheduling_confusion_group_has_both_intents() -> None:
+def test_existing_test_split_cases_remain_unchanged() -> None:
+    cases = load_cases()
+
+    actual_test_cases = {
+        case.case_id: (
+            case.query,
+            case.expected_faq_id,
+            case.intent,
+            case.confusion_group,
+            case.answerable,
+        )
+        for case in cases
+        if case.split == "test"
+    }
+
+    assert actual_test_cases == EXPECTED_TEST_CASES
+
+
+def test_cancellation_rescheduling_confusion_group_is_covered_in_dev() -> None:
     cases = load_cases()
 
     confusion_cases = [
@@ -144,23 +208,30 @@ def test_cancellation_rescheduling_confusion_group_has_both_intents() -> None:
         if case.confusion_group == "appointment_cancellation_rescheduling"
     ]
 
-    assert {case.intent for case in confusion_cases} == {
-        "appointment_cancellation",
-        "appointment_rescheduling",
+    expected_targets = {
+        "appointment_cancellation": "faq_como_hago_para_cancelar_un_turno",
+        "appointment_rescheduling": "faq_puedo_reprogramar_mi_turno",
     }
-    assert {case.expected_faq_id for case in confusion_cases} == {
+
+    assert Counter(
+        (case.split, case.intent) for case in confusion_cases
+    ) == Counter(
+        {
+            ("dev", "appointment_cancellation"): 3,
+            ("dev", "appointment_rescheduling"): 3,
+            ("test", "appointment_cancellation"): 1,
+            ("test", "appointment_rescheduling"): 1,
+        }
+    )
+    assert {
+        case.expected_faq_id for case in confusion_cases
+    } == {
         "faq_como_hago_para_cancelar_un_turno",
         "faq_puedo_reprogramar_mi_turno",
     }
-    assert {case.split for case in confusion_cases} == {"test"}
-    cancellation_case = next(
-        case
+    assert all(
+        case.expected_faq_id == expected_targets[case.intent]
         for case in confusion_cases
-        if case.intent == "appointment_cancellation"
-    )
-    assert cancellation_case.case_id == "sem_appointment_cancellation_001"
-    assert cancellation_case.query == (
-        "No voy a poder asistir y quiero dar de baja el turno, ¿cómo aviso?"
     )
 
 
