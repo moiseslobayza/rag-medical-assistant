@@ -112,6 +112,7 @@ class FakeRetriever:
             ],
             metadatas=[
                 {
+                    "faq_id": build_faq_id(canonical),
                     "pregunta_original": canonical,
                     "respuesta_original": f"Answer for {canonical}",
                 }
@@ -164,13 +165,21 @@ class RecordingScorer:
 def experiment_fixture(tmp_path: Path) -> SimpleNamespace:
     questions = [f"Canonical question {index}?" for index in range(1, 13)]
     answers = [f"Canonical answer {index}." for index in range(1, 13)]
+    faq_ids = [build_faq_id(question) for question in questions]
     knowledge_base_path = tmp_path / "knowledge_base.csv"
     _write_csv(
         knowledge_base_path,
-        ["pregunta", "respuesta"],
+        ["faq_id", "intent", "category", "question", "aliases", "answer"],
         [
-            {"pregunta": question, "respuesta": answer}
-            for question, answer in zip(questions, answers)
+            {
+                "faq_id": faq_id,
+                "intent": "appointment_booking",
+                "category": "appointments",
+                "question": question,
+                "aliases": "[]",
+                "answer": answer,
+            }
+            for faq_id, question, answer in zip(faq_ids, questions, answers)
         ],
     )
 
@@ -212,7 +221,7 @@ def experiment_fixture(tmp_path: Path) -> SimpleNamespace:
     dataset_path = tmp_path / "semantic_cases.csv"
     _write_csv(dataset_path, CASE_COLUMNS, cases)
     factory = RecordingRetrieverFactory(rankings)
-    corpus_hash = compute_corpus_sha256(questions, answers)
+    corpus_hash = compute_corpus_sha256(faq_ids, questions, answers)
     return SimpleNamespace(
         answers=answers,
         cases=cases,
@@ -303,8 +312,9 @@ def test_current_knowledge_base_matches_the_frozen_corpus_hash() -> None:
     )
 
     digest = compute_corpus_sha256(
-        knowledge_base["pregunta"].astype(str).tolist(),
-        knowledge_base["respuesta"].astype(str).tolist(),
+        knowledge_base["faq_id"].astype(str).tolist(),
+        knowledge_base["question"].astype(str).tolist(),
+        knowledge_base["answer"].astype(str).tolist(),
     )
 
     assert digest == EXPECTED_CORPUS_SHA256
@@ -527,7 +537,10 @@ def test_malformed_or_duplicate_candidates_are_rejected_before_scoring(
         def retrieve(self, question: str) -> RetrievalResult:
             documents = [f"Document {index}" for index in range(10)]
             metadatas = [
-                {"pregunta_original": canonical}
+                {
+                    "faq_id": build_faq_id(canonical),
+                    "pregunta_original": canonical,
+                }
                 for canonical in questions
             ]
             distances = [index / 100 for index in range(10)]

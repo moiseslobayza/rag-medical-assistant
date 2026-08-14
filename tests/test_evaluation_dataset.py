@@ -168,9 +168,7 @@ def test_versioned_dataset_has_expected_schema_and_current_coverage() -> None:
     knowledge_base = validate_knowledge_base(
         load_knowledge_base(KNOWLEDGE_BASE_PATH)
     )
-    available_faq_ids = {
-        build_faq_id(question) for question in knowledge_base["pregunta"]
-    }
+    available_faq_ids = set(knowledge_base["faq_id"])
     covered_faq_ids = {case.expected_faq_id for case in cases}
 
     assert len(available_faq_ids) == 20
@@ -429,15 +427,39 @@ def test_loader_rejects_an_unanswerable_case_with_target(tmp_path: Path) -> None
         load_cases(path)
 
 
-def test_loader_rejects_ambiguous_generated_faq_ids(tmp_path: Path) -> None:
+def test_loader_rejects_duplicate_explicit_faq_ids(tmp_path: Path) -> None:
     knowledge_base_path = tmp_path / "knowledge_base.csv"
     with knowledge_base_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["pregunta", "respuesta"])
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "faq_id",
+                "intent",
+                "category",
+                "question",
+                "aliases",
+                "answer",
+            ],
+        )
         writer.writeheader()
         writer.writerows(
             [
-                {"pregunta": "¿Pregunta?", "respuesta": "Respuesta uno"},
-                {"pregunta": "Pregunta!", "respuesta": "Respuesta dos"},
+                {
+                    "faq_id": "faq_duplicate_identity",
+                    "intent": "appointment_booking",
+                    "category": "appointments",
+                    "question": "Canonical question one?",
+                    "aliases": "[]",
+                    "answer": "Canonical answer one.",
+                },
+                {
+                    "faq_id": "faq_duplicate_identity",
+                    "intent": "appointment_booking",
+                    "category": "appointments",
+                    "question": "Canonical question two?",
+                    "aliases": "[]",
+                    "answer": "Canonical answer two.",
+                },
             ]
         )
     path = write_cases(
@@ -445,12 +467,12 @@ def test_loader_rejects_ambiguous_generated_faq_ids(tmp_path: Path) -> None:
         [
             {
                 **VALID_ROW,
-                "expected_faq_id": "faq_pregunta",
+                "expected_faq_id": "faq_duplicate_identity",
             }
         ],
     )
 
-    with pytest.raises(ValueError, match="generate duplicate FAQ IDs"):
+    with pytest.raises(ValueError, match="Duplicate faq_id"):
         load_semantic_evaluation_cases(
             path,
             knowledge_base_path=knowledge_base_path,

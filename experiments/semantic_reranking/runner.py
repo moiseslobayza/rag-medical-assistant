@@ -17,7 +17,6 @@ from src.evaluation_dataset import (
     SEMANTIC_RETRIEVAL_DATASET_SCHEMA_VERSION,
     VALID_SPLITS,
     SemanticEvaluationCase,
-    build_faq_id,
 )
 from src.knowledge_base import (
     build_documents,
@@ -111,10 +110,7 @@ def _available_faq_ids(
     knowledge_base = validate_knowledge_base(
         load_knowledge_base(knowledge_base_path)
     )
-    faq_ids = [
-        build_faq_id(str(question))
-        for question in knowledge_base["pregunta"]
-    ]
+    faq_ids = knowledge_base["faq_id"].astype(str).tolist()
     duplicates = sorted(
         faq_id
         for faq_id, count in Counter(faq_ids).items()
@@ -122,7 +118,7 @@ def _available_faq_ids(
     )
     if duplicates:
         raise ValueError(
-            "Knowledge-base questions generate duplicate FAQ IDs: "
+            "Knowledge base contains duplicate FAQ IDs: "
             f"{', '.join(duplicates)}"
         )
     return frozenset(faq_ids)
@@ -332,7 +328,12 @@ def _build_candidates(
                 "Retriever metadata must include pregunta_original for case: "
                 f"{case.case_id}"
             )
-        faq_id = build_faq_id(question)
+        faq_id = str(metadata.get("faq_id", "")).strip()
+        if not faq_id:
+            raise ValueError(
+                "Retriever metadata must include faq_id for case: "
+                f"{case.case_id}"
+            )
         if faq_id in seen_faq_ids:
             raise ValueError(
                 "Retriever returned a duplicate FAQ candidate for case "
@@ -827,9 +828,10 @@ def run_semantic_reranking_experiment(
     knowledge_base = validate_knowledge_base(
         load_knowledge_base(knowledge_base_path)
     )
-    questions = knowledge_base["pregunta"].astype(str).tolist()
-    answers = knowledge_base["respuesta"].astype(str).tolist()
-    corpus_sha256 = compute_corpus_sha256(questions, answers)
+    faq_ids = knowledge_base["faq_id"].astype(str).tolist()
+    questions = knowledge_base["question"].astype(str).tolist()
+    answers = knowledge_base["answer"].astype(str).tolist()
+    corpus_sha256 = compute_corpus_sha256(faq_ids, questions, answers)
     if corpus_sha256 != expected_corpus_sha256:
         raise ValueError(
             "Corpus SHA-256 does not match the expected semantic baseline: "

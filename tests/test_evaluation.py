@@ -13,6 +13,7 @@ from src.evaluation import (
     EvaluationCase,
     compare_embedding_models,
 )
+from src.evaluation_dataset import build_faq_id
 from src.retrieval import ChromaRetriever
 
 
@@ -57,8 +58,12 @@ def make_knowledge_base(questions: list[str] | None = None) -> pd.DataFrame:
     selected_questions = QUESTIONS if questions is None else questions
     return pd.DataFrame(
         {
-            "pregunta": selected_questions,
-            "respuesta": [
+            "faq_id": [build_faq_id(question) for question in selected_questions],
+            "intent": ["appointment_booking"] * len(selected_questions),
+            "category": ["appointments"] * len(selected_questions),
+            "question": selected_questions,
+            "aliases": ["[]"] * len(selected_questions),
+            "answer": [
                 f"Respuesta {index}"
                 for index in range(1, len(selected_questions) + 1)
             ],
@@ -98,7 +103,10 @@ def install_evaluation_doubles(
             ],
             "metadatas": [
                 [
-                    {"pregunta_original": question}
+                    {
+                        "faq_id": build_faq_id(question),
+                        "pregunta_original": question,
+                    }
                     for question in questions[:n_results]
                 ]
             ],
@@ -297,8 +305,14 @@ def test_evaluation_embedding_prefixes_normalization_and_chroma_payload(
         documents=raw_documents,
         embeddings=[[1.0, 0.0], [2.0, 0.0]],
         metadatas=[
-            {"pregunta_original": "Pregunta uno"},
-            {"pregunta_original": "Pregunta dos"},
+            {
+                "faq_id": "faq_pregunta_uno",
+                "pregunta_original": "Pregunta uno",
+            },
+            {
+                "faq_id": "faq_pregunta_dos",
+                "pregunta_original": "Pregunta dos",
+            },
         ],
     )
     create_call = doubles.client.create_collection.call_args
@@ -394,11 +408,28 @@ def test_evaluate_rejects_blank_query_before_embedding_or_chroma(
     ("knowledge_base", "message"),
     [
         (
-            pd.DataFrame({"pregunta": ["Pregunta"]}),
-            "Missing required columns: respuesta",
+            pd.DataFrame(
+                {
+                    "faq_id": ["faq_pregunta"],
+                    "intent": ["appointment_booking"],
+                    "category": ["appointments"],
+                    "question": ["Pregunta"],
+                    "aliases": ["[]"],
+                }
+            ),
+            "Missing required columns: answer",
         ),
         (
-            pd.DataFrame({"pregunta": ["   "], "respuesta": ["  "]}),
+            pd.DataFrame(
+                {
+                    "faq_id": ["faq_pregunta"],
+                    "intent": ["appointment_booking"],
+                    "category": ["appointments"],
+                    "question": ["   "],
+                    "aliases": ["[]"],
+                    "answer": ["  "],
+                }
+            ),
             "The knowledge base contains no valid records.",
         ),
     ],
@@ -425,10 +456,13 @@ def test_from_csv_cleans_rows_and_builds_current_evaluation_artifacts(
 ) -> None:
     path = tmp_path / "knowledge_base.csv"
     path.write_text(
-        "pregunta,respuesta\n"
-        '"  Pregunta valida  "," Respuesta valida "\n'
-        ',"Respuesta sin pregunta"\n'
-        '"Pregunta sin respuesta",\n',
+        "faq_id,intent,category,question,aliases,answer\n"
+        'faq_pregunta_valida,appointment_booking,appointments,'
+        '"  Pregunta valida  ","[]"," Respuesta valida "\n'
+        'faq_sin_pregunta,appointment_booking,appointments,,"[]",'
+        '"Respuesta sin pregunta"\n'
+        'faq_sin_respuesta,appointment_booking,appointments,'
+        '"Pregunta sin respuesta","[]",\n',
         encoding="utf-8",
     )
     doubles = install_evaluation_doubles(monkeypatch)
@@ -445,13 +479,25 @@ def test_from_csv_cleans_rows_and_builds_current_evaluation_artifacts(
     doubles.embedding_factory.assert_called_once_with(E5_MODEL)
     doubles.chroma_factory.assert_called_once_with()
     assert evaluator.knowledge_base.to_dict("records") == [
-        {"pregunta": "Pregunta valida", "respuesta": "Respuesta valida"}
+        {
+            "faq_id": "faq_pregunta_valida",
+            "intent": "appointment_booking",
+            "category": "appointments",
+            "question": "Pregunta valida",
+            "aliases": (),
+            "answer": "Respuesta valida",
+        }
     ]
     assert evaluator.documents == [
         "Pregunta frecuente: Pregunta valida\nRespuesta: Respuesta valida"
     ]
     assert evaluator.ids == ["doc_0"]
-    assert evaluator.metadatas == [{"pregunta_original": "Pregunta valida"}]
+    assert evaluator.metadatas == [
+        {
+            "faq_id": "faq_pregunta_valida",
+            "pregunta_original": "Pregunta valida",
+        }
+    ]
 
 
 def test_from_csv_rejects_missing_file_before_loading_integrations(

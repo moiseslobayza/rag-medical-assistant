@@ -9,21 +9,41 @@ import pytest
 from src import MedicalRAGChatbot, RetrievalResult
 
 
-VALID_ROWS = [
+SCHEMA_FIELDS = [
+    "faq_id",
+    "intent",
+    "category",
+    "question",
+    "aliases",
+    "answer",
+]
+CSV_ROWS = [
     {
-        "pregunta": "¿Cómo puedo sacar un turno?",
-        "respuesta": "Podés solicitarlo por WhatsApp.",
+        "faq_id": "faq_como_puedo_sacar_un_turno",
+        "intent": "appointment_booking",
+        "category": "appointments",
+        "question": "¿Cómo puedo sacar un turno?",
+        "aliases": "[]",
+        "answer": "Podés solicitarlo por WhatsApp.",
     },
     {
-        "pregunta": "¿Cómo confirmo mi turno?",
-        "respuesta": "Respondé el mensaje de confirmación.",
+        "faq_id": "faq_como_confirmo_mi_turno",
+        "intent": "appointment_confirmation",
+        "category": "appointments",
+        "question": "¿Cómo confirmo mi turno?",
+        "aliases": "[]",
+        "answer": "Respondé el mensaje de confirmación.",
     },
+]
+VALIDATED_ROWS = [
+    {**row, "aliases": ()}
+    for row in CSV_ROWS
 ]
 
 
 def write_knowledge_base(path: Path, rows: list[dict[str, str]]) -> Path:
     with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["pregunta", "respuesta"])
+        writer = csv.DictWriter(handle, fieldnames=SCHEMA_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
     return path
@@ -37,7 +57,7 @@ def build_chatbot(
 ) -> MedicalRAGChatbot:
     path = write_knowledge_base(
         tmp_path / "knowledge_base.csv",
-        VALID_ROWS if rows is None else rows,
+        CSV_ROWS if rows is None else rows,
     )
     return MedicalRAGChatbot.from_csv(path, top_k=top_k)
 
@@ -48,7 +68,7 @@ def test_from_csv_loads_valid_knowledge_base(
 ) -> None:
     chatbot = build_chatbot(tmp_path)
 
-    assert chatbot.knowledge_base.to_dict("records") == VALID_ROWS
+    assert chatbot.knowledge_base.to_dict("records") == VALIDATED_ROWS
     assert chatbot.documents is chatbot.retriever.documents
     assert chatbot.ids is chatbot.retriever.ids
     assert chatbot.metadatas is chatbot.retriever.metadatas
@@ -71,18 +91,29 @@ def test_from_csv_rejects_missing_file_before_loading_models(tmp_path: Path) -> 
 
 def test_from_csv_rejects_missing_required_columns(tmp_path: Path) -> None:
     path = tmp_path / "missing_column.csv"
-    path.write_text('pregunta\n"¿Cómo solicito un turno?"\n', encoding="utf-8")
+    path.write_text(
+        "faq_id,intent,category,question,aliases\n"
+        'faq_turno,appointment_booking,appointments,"¿Cómo solicito un turno?",[]\n',
+        encoding="utf-8",
+    )
 
-    with pytest.raises(ValueError, match="Missing required columns: respuesta"):
+    with pytest.raises(ValueError, match="Missing required columns: answer"):
         MedicalRAGChatbot.from_csv(path)
 
 
 @pytest.mark.parametrize(
     "csv_contents",
     [
-        "pregunta,respuesta\n",
-        'pregunta,respuesta\n,"Respuesta sin pregunta"\n"Pregunta sin respuesta",\n',
-        'pregunta,respuesta\n"   ","  "\n',
+        "faq_id,intent,category,question,aliases,answer\n",
+        (
+            "faq_id,intent,category,question,aliases,answer\n"
+            'faq_one,appointment_booking,appointments,,[],"Respuesta sin pregunta"\n'
+            'faq_two,appointment_booking,appointments,"Pregunta sin respuesta",[],\n'
+        ),
+        (
+            "faq_id,intent,category,question,aliases,answer\n"
+            'faq_blank,appointment_booking,appointments,"   ",[],"  "\n'
+        ),
     ],
     ids=["no-rows", "missing-values", "whitespace-only"],
 )
@@ -183,7 +214,7 @@ def test_rejects_non_positive_top_k(
     tmp_path: Path,
     top_k: int,
 ) -> None:
-    path = write_knowledge_base(tmp_path / "knowledge_base.csv", VALID_ROWS)
+    path = write_knowledge_base(tmp_path / "knowledge_base.csv", CSV_ROWS)
 
     with pytest.raises(
         ValueError,
