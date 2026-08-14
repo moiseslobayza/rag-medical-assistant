@@ -1,480 +1,360 @@
 # RAG Medical Assistant
 
-Sistema de preguntas y respuestas basado en **Retrieval-Augmented Generation
-(RAG)** para consultas administrativas de un consultorio médico privado.
+Asistente de preguntas y respuestas para consultas administrativas de un
+consultorio médico, construido con Retrieval-Augmented Generation (RAG). El
+proyecto muestra un pipeline modular, una base de conocimiento con identidad
+estable, evaluación semántica versionada y validaciones reproducibles.
 
-El proyecto transforma una consulta en un embedding, recupera contexto relevante
-desde una base vectorial en memoria y utiliza un modelo generativo para redactar
-una respuesta en español basada en ese contexto.
+> El asistente responde información administrativa. No realiza diagnósticos ni
+> reemplaza la atención de un profesional de la salud.
 
-> **Alcance:** el asistente trabaja con información administrativa. No realiza
-> diagnósticos ni reemplaza la evaluación de un profesional de la salud.
+## Objetivo
 
-## Estado actual
+Este repositorio presenta, con foco de portfolio, el recorrido completo desde un
+prototipo de notebook hasta una aplicación CLI verificable:
 
-La versión actual ofrece:
+- carga y validación de conocimiento estructurado;
+- embeddings multilingües y retrieval vectorial con Chroma;
+- generación condicionada por contexto con FLAN-T5;
+- componentes inyectables y imports diferidos;
+- tests deterministas completamente offline;
+- smoke tests reales y benchmark semántico en GitHub Actions;
+- experimentos documentados, incluidos resultados negativos.
 
-- una interfaz interactiva por terminal;
-- componentes separados para configuración, conocimiento, retrieval, generación,
-  orquestación y evaluación;
-- evaluación de modelos de embeddings independiente del generador;
-- 54 casos de test deterministas que pueden ejecutarse completamente offline;
-- smoke tests reales de retrieval y del pipeline RAG completo en GitHub Actions.
+El alcance actual es deliberado: es una aplicación CLI local. No incluye API
+HTTP/FastAPI, Docker, persistencia del índice ni despliegue.
 
-Todavía **no existen** una API HTTP o FastAPI, endpoints de consulta o health
-check, configuración mediante variables de entorno, `.env.example`, Dockerfile,
-manifiestos ni servicio de despliegue. Tampoco hay persistencia del índice,
-autenticación, rate limiting u observabilidad de producción.
-
-## Arquitectura modular
+## Arquitectura
 
 ```text
-main.py (composition root)
-  |
-  +-- DEFAULT_RAG_CONFIG
-  |
-  +-- src.cli.main
-        |
-        +-- MedicalRAGChatbot (fachada y composición concreta)
-              |
-              +-- knowledge_base.py
-              |     +-- carga y validación del CSV
-              |     +-- documentos, IDs y metadatos
-              |
-              +-- RAGService
-                    +-- ChromaRetriever
-                    |     +-- Sentence Transformer
-                    |     +-- prefijos E5 y embeddings normalizados
-                    |     +-- Chroma EphemeralClient
-                    |
-                    +-- FlanT5Generator
-                          +-- PyTorch y selección de dispositivo
-                          +-- tokenizer y FLAN-T5
+main.py
+  └── src.cli
+        └── MedicalRAGChatbot              # fachada y composición concreta
+              ├── knowledge_base.py        # CSV, validación y documentos
+              └── RAGService               # orquestación
+                    ├── ChromaRetriever     # embeddings + búsqueda Top-K
+                    └── FlanT5Generator     # prompt + generación
 
-evaluation.py
-  +-- reutiliza knowledge_base.py
-  +-- construye un ChromaRetriever por modelo
-  +-- produce summary y details sin cargar FLAN-T5
+config.py                                  # defaults inmutables
+evaluation.py                              # evaluación histórica de embeddings
+evaluation_dataset.py                      # dataset semántico versionado
+semantic_benchmark.py                      # benchmark estructurado sobre dev
+experiments/semantic_reranking/            # harness experimental, no productivo
 ```
 
-`MedicalRAGChatbot` se conserva como fachada compatible para la CLI y para el
-uso programático. La coordinación retrieval -> contexto -> generación reside en
-`RAGService`, que depende de contratos inyectables y no de implementaciones
-concretas.
+### Responsabilidades
 
-## Responsabilidades de los módulos
-
-| Módulo | Responsabilidad actual |
+| Módulo | Responsabilidad |
 |---|---|
-| `src/config.py` | Define `RAGConfig`, una dataclass inmutable con los defaults actuales de rutas, modelos, Chroma, tokenización y generación. No lee variables de entorno. |
-| `src/knowledge_base.py` | Carga el CSV, valida columnas y registros, limpia espacios y construye documentos, IDs y metadatos. |
-| `src/retrieval.py` | Carga embeddings de forma diferida, aplica los prefijos E5, normaliza vectores, crea el índice Chroma con distancia coseno y ejecuta búsquedas Top-K. |
-| `src/generation.py` | Carga PyTorch y Transformers de forma diferida, selecciona CPU/CUDA, construye el prompt, tokeniza, ejecuta FLAN-T5 y limpia la respuesta. |
-| `src/service.py` | Valida la consulta, coordina retrieval, conserva el orden del contexto y delega la generación. |
-| `src/chatbot.py` | Compone conocimiento, retriever y generador; mantiene `MedicalRAGChatbot` y sus atributos históricos como fachada compatible. |
-| `src/cli.py` | Implementa el bucle interactivo, comandos de salida, consultas vacías y manejo de excepciones; permite inyectar fábrica, entrada y salida para tests. |
-| `src/evaluation.py` | Compara retrieval entre modelos usando los componentes compartidos de conocimiento y Chroma, sin construir el generador. Devuelve DataFrames de resumen y detalle. |
+| `src/config.py` | Define `RAGConfig`, una dataclass inmutable con rutas, modelos, colección, `top_k` y parámetros actuales. |
+| `src/knowledge_base.py` | Carga y valida el CSV, normaliza aliases y construye documentos, IDs internos y metadata. |
+| `src/retrieval.py` | Carga Sentence Transformers y Chroma de forma diferida, aplica prefijos E5, normaliza embeddings y recupera Top-K con distancia coseno. |
+| `src/generation.py` | Carga Torch/Transformers de forma diferida, construye el prompt literal, tokeniza, ejecuta FLAN-T5 y decodifica la respuesta. |
+| `src/service.py` | Rechaza consultas vacías y coordina retrieval, contexto y generación mediante dependencias inyectables. |
+| `src/chatbot.py` | Compone el sistema y conserva `MedicalRAGChatbot` como fachada compatible. |
+| `src/cli.py` | Implementa el chat interactivo y permite inyectar entrada, salida y fábrica para tests. |
+| `src/evaluation.py` | Compara modelos de embeddings sin cargar el generador y conserva las métricas históricas. |
+| `src/evaluation_dataset.py` | Carga y valida los casos semánticos versionados. |
+| `src/semantic_benchmark.py` | Ejecuta el benchmark reproducible, calcula rankings, métricas y hash del corpus, y guarda CSV o JSON. |
 
-## Flujo completo de una consulta
+`import src` no carga Torch, Transformers, Chroma ni Sentence Transformers. Las
+integraciones pesadas se importan al construir sus componentes; esto evita
+efectos laterales, permite tests offline y facilita reutilizar el servicio desde
+otra interfaz en el futuro.
 
-### Inicialización
+## Flujo de una consulta
 
-1. `main.py` toma la ruta, los modelos y `top_k` desde `DEFAULT_RAG_CONFIG`.
-2. La CLI solicita construir `MedicalRAGChatbot`.
-3. `knowledge_base.py` carga el CSV, valida `pregunta` y `respuesta`, descarta
-   filas inválidas y limpia espacios.
-4. Se construyen los documentos, IDs y metadatos en el orden del CSV.
-5. `ChromaRetriever` carga el modelo de embeddings.
-6. Para E5, agrega `passage:` únicamente al texto enviado al embedder.
-7. Los documentos se convierten en embeddings normalizados.
-8. Se crea una colección Chroma efímera con similitud coseno y se indexan los
-   documentos originales.
-9. `FlanT5Generator` carga PyTorch, el tokenizer y FLAN-T5, y selecciona CUDA si
-   está disponible o CPU en caso contrario.
+1. `main.py` delega en la CLI y usa `DEFAULT_RAG_CONFIG`.
+2. `knowledge_base.py` valida las 20 FAQs y conserva su orden.
+3. Cada FAQ se transforma exactamente en:
 
-### Consulta y respuesta
+   ```text
+   Pregunta frecuente: {question}
+   Respuesta: {answer}
+   ```
 
-1. La CLI recorta la entrada y reconoce `salir`, `exit` y `quit` sin distinguir
-   mayúsculas.
-2. `RAGService` rechaza una consulta vacía antes de retrieval o generación.
-3. El retriever recorta la consulta y, para E5, aplica el prefijo `query:`.
-4. Se genera un embedding normalizado y Chroma recupera
-   `min(top_k, cantidad_de_documentos)` resultados.
-5. `RetrievalResult` conserva documentos, metadatos y distancias en el orden
-   devuelto por Chroma.
-6. El servicio une los documentos recuperados con dos saltos de línea.
-7. El generador incorpora ese contexto y la consulta original al prompt.
-8. El prompt se tokeniza con truncado y `max_length=512`.
-9. FLAN-T5 genera sin muestreo, con `num_beams=4`, `do_sample=False` y hasta
-   100 tokens nuevos dentro de
+4. Para E5, solo el texto enviado al embedder recibe el prefijo `passage: `.
+5. Chroma indexa los 20 documentos con IDs internos `doc_0` a `doc_19` y
+   similitud coseno.
+6. La consulta recibe el prefijo `query: ` y se convierte en un embedding
+   normalizado.
+7. Chroma devuelve hasta `top_k` documentos, metadata y distancias.
+8. `RAGService` conserva el orden recuperado y forma el contexto.
+9. FLAN-T5 tokeniza con truncado y `max_length=512`; genera con
+   `max_new_tokens=100`, `do_sample=False` y `num_beams=4` dentro de
    `torch.inference_mode()`.
-10. La respuesta se decodifica, se recortan espacios y la CLI la muestra. Un
-    error de respuesta se informa sin finalizar la conversación.
+10. La respuesta se decodifica con `skip_special_tokens=True` y se limpian los
+    espacios finales.
 
-## Tecnologías y modelos
+## Base de conocimiento e identidad
 
-- Python
-- Pandas
-- Pytest
-- Sentence Transformers
-- Hugging Face Transformers
+La fuente productiva está en `data/knowledge_base.csv` y usa este esquema:
+
+```text
+faq_id,intent,category,question,aliases,answer
+```
+
+- `faq_id` es la identidad semántica permanente de cada FAQ.
+- `intent` y `category` son vocabularios controlados usados como metadata.
+- `question` y `answer` conservan el contenido canónico.
+- `aliases` es un array JSON. Actualmente todos valen `[]`.
+- Los aliases no participan todavía en embeddings ni retrieval.
+- `doc_N` sigue siendo la clave interna de Chroma; no es la identidad de la FAQ.
+
+El benchmark y la metadata consumen directamente `faq_id`: el texto de la
+pregunta ya no es la autoridad de identidad. Se mantienen
+`pregunta_original` y `respuesta_original` para compatibilidad observable.
+
+Los siguientes hashes fijan el corpus actual:
+
+| Contrato | SHA-256 |
+|---|---|
+| Corpus lógico ordenado (`faq_id`, pregunta y respuesta) | `b3009176f1fea729704e38722d47cdb6d861adcec0e07f80180f151c4adbc17c` |
+| Documentos enviados al pipeline | `c53e213a7bdc6a8c24245ce6d9e31a4f999400d953f2fde4cec4c1643607678d` |
+| Passages E5 | `dc8c9396a06da7bf10c3ff3ed330a3a4d5945112e12a2d21d99736ae5a84ea17` |
+
+## Tecnologías y defaults
+
+- Python, Pandas y Pytest
+- Sentence Transformers y Hugging Face Transformers
 - Chroma
 - PyTorch
-- FLAN-T5
 - GitHub Actions
 
-Defaults actuales:
+Configuración actual:
 
-- **Embeddings:** `intfloat/multilingual-e5-small`
-- **Generación:** `google/flan-t5-small`
-- **Top-K:** `3`
-- **Distancia de Chroma:** coseno
-- **Colección principal:** `medical_office_knowledge`
-
-La evaluación histórica también compara:
-
-- `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
-- `intfloat/multilingual-e5-small`
-
-## Base de conocimiento
-
-La base contiene preguntas y respuestas administrativas sobre:
-
-- turnos y confirmaciones;
-- horarios de atención;
-- ubicación;
-- obra social y atención particular;
-- cancelaciones y reprogramaciones;
-- recetas y certificados;
-- formas de pago y facturación;
-- estudios previos y resultados.
-
-Archivo actual:
-
-```text
-data/knowledge_base.csv
-```
-
-Cada registro válido se transforma en:
-
-```text
-Pregunta frecuente: <pregunta>
-Respuesta: <respuesta>
-```
-
-La ruta por defecto es relativa al directorio de ejecución. Los comandos de este
-README deben ejecutarse desde la raíz del repositorio.
-
-## Estructura del proyecto
-
-```text
-rag-medical-assistant/
-|-- .github/
-|   `-- workflows/
-|       `-- validate.yml
-|-- data/
-|   `-- knowledge_base.csv
-|-- notebooks/
-|   `-- embedding_experiments.ipynb
-|-- src/
-|   |-- __init__.py
-|   |-- chatbot.py
-|   |-- cli.py
-|   |-- config.py
-|   |-- evaluation.py
-|   |-- generation.py
-|   |-- knowledge_base.py
-|   |-- retrieval.py
-|   `-- service.py
-|-- tests/
-|   |-- conftest.py
-|   |-- test_chatbot.py
-|   |-- test_cli.py
-|   |-- test_config.py
-|   |-- test_evaluation.py
-|   |-- test_generation.py
-|   |-- test_knowledge_base.py
-|   |-- test_main.py
-|   |-- test_retrieval.py
-|   `-- test_service.py
-|-- main.py
-|-- requirements-dev.txt
-|-- requirements-experiments.txt
-|-- requirements.txt
-`-- README.md
-```
+| Componente | Valor |
+|---|---|
+| Embeddings | `intfloat/multilingual-e5-small` |
+| Generación | `google/flan-t5-small` |
+| Top-K productivo | `3` |
+| Espacio de Chroma | coseno |
+| Colección | `medical_office_knowledge` |
 
 ## Instalación
 
-GitHub Actions valida el proyecto con Python 3.11. Desde la raíz del repositorio:
+GitHub Actions valida el proyecto con Python 3.11. Desde la raíz:
 
 ```bash
 python -m venv .venv
 ```
 
-Activar el entorno en Linux o macOS:
+Activación en Linux/macOS:
 
 ```bash
 source .venv/bin/activate
 ```
 
-En PowerShell:
+Activación en PowerShell:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 ```
 
-Para ejecutar la CLI o una evaluación real, instalar las dependencias de
-runtime:
+Dependencias de ejecución:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-Para ejecutar además los tests locales:
+Dependencias de tests offline:
 
 ```bash
 python -m pip install -r requirements-dev.txt
 ```
 
-Para ejecutar los experimentos de reranking y sus mediciones, instalar el
-conjunto experimental. Este archivo incluye las dependencias de runtime sin
-duplicarlas:
+Las dependencias de los experimentos de reranking están aisladas y no son
+necesarias para usar el RAG:
 
 ```bash
 python -m pip install -r requirements-experiments.txt
 ```
 
-## Ejecutar la CLI
+La primera ejecución real puede descargar modelos desde Hugging Face y tardar
+varios minutos. Las siguientes pueden reutilizar la caché local.
+
+## Ejecución
+
+Iniciar la CLI:
 
 ```bash
 python main.py
 ```
 
-La primera ejecución puede descargar los modelos desde Hugging Face y tardar
-varios minutos. Las siguientes pueden utilizar la caché local.
+Los comandos `salir`, `exit` y `quit` cierran la conversación sin distinguir
+mayúsculas. Las consultas vacías se ignoran y un error se informa sin cerrar el
+bucle.
 
-Para cerrar el chat se puede escribir cualquiera de estos comandos:
+## Tests y CI
 
-```text
-salir
-exit
-quit
-```
+La suite contiene **304 tests deterministas**. Usa dobles para embeddings,
+Chroma, tokenizer, generación, Torch y adaptadores experimentales; no descarga
+modelos, no contacta Hugging Face y no necesita GPU.
 
-## Tests y validaciones
-
-### Tests unitarios deterministas y offline
-
-La suite actual contiene **54 casos de test**. Usa dobles para embeddings,
-Chroma, tokenizer, modelo generativo y PyTorch. Los stubs de `tests/conftest.py`
-fallan si un test unitario intenta utilizar una integración real.
-
-Por eso esta suite:
-
-- no descarga modelos;
-- no contacta Hugging Face;
-- no necesita GPU;
-- protege contratos observables de CLI, configuración, conocimiento, retrieval,
-  generación, servicio y evaluación.
-
-Ejemplo en Bash:
+Bash:
 
 ```bash
-python -m pip install -r requirements-dev.txt
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 python -m pytest
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 \
+  python -m pytest
 ```
 
-Ejemplo en PowerShell:
+PowerShell:
 
 ```powershell
-python -m pip install -r requirements-dev.txt
 $env:HF_HUB_OFFLINE = "1"
 $env:TRANSFORMERS_OFFLINE = "1"
 $env:HF_DATASETS_OFFLINE = "1"
 python -m pytest
 ```
 
-Validación de sintaxis utilizada durante el desarrollo:
+Validación de sintaxis:
 
 ```bash
-python -m compileall main.py src tests
+python -m compileall main.py src tests experiments scripts
 ```
 
-### Smoke tests reales
+El workflow `.github/workflows/validate.yml` ejecuta, en este orden:
 
-El workflow `.github/workflows/validate.yml` ejecuta primero los tests
-deterministas. Después instala las dependencias de runtime y realiza:
+1. tests deterministas;
+2. instalación de dependencias runtime;
+3. compilación;
+4. smoke real de retrieval;
+5. smoke real del RAG end-to-end;
+6. benchmark semántico únicamente sobre `dev`;
+7. validación, resumen y publicación del artifact JSON del baseline.
 
-1. un smoke test de retrieval con MiniLM y E5 sobre tres consultas, usando
-   Top-1 y Top-3;
-2. un smoke test end-to-end que carga E5 y FLAN-T5, recupera contexto y exige
-   una respuesta no vacía.
+Los smoke tests reales pueden descargar E5, el embedding MiniLM histórico y
+FLAN-T5. GitHub Actions no descarga ni ejecuta los rerankers experimentales.
 
-Estos smokes sí pueden descargar modelos, requieren acceso de red y consumen más
-tiempo y memoria. Verifican que las integraciones reales funcionen, pero no
-demuestran que cada ranking o respuesta sea semánticamente correcto. Tampoco
-reproducen la tabla histórica de diez consultas mostrada más abajo.
+## Evaluación semántica
 
-El workflow se ejecuta en pushes y pull requests hacia `main`, y también puede
-iniciarse manualmente mediante `workflow_dispatch`.
+El dataset versionado está en
+`data/evaluation/semantic_retrieval_cases.csv`. Se mantiene separado de la base
+productiva y contiene metadata de intención, grupo de confusión, respondibilidad
+y split. El split `dev` se usa para medir cambios; el split reservado no se usó
+para seleccionar parámetros, modelos o aliases.
 
-## Evaluación de embeddings
+Ejecutar el baseline real sobre `dev`:
 
-`src/evaluation.py` compara retrieval entre modelos sin cargar PyTorch,
-Transformers ni FLAN-T5. Reutiliza la misma carga de conocimiento y el mismo
-`ChromaRetriever` que el asistente.
-
-Una evaluación real sí construye Sentence Transformers e índices Chroma. Con
-las dependencias de runtime instaladas, se puede ejecutar desde un intérprete o
-script Python en la raíz del repositorio:
-
-```python
-from pathlib import Path
-
-from src.evaluation import EvaluationCase, compare_embedding_models
-
-cases = [
-    EvaluationCase(
-        query="Necesito cambiar la fecha de mi cita, ¿qué hago?",
-        expected_question="¿Puedo reprogramar mi turno?",
-    ),
-    EvaluationCase(
-        query="¿Con qué medios puedo abonar la consulta?",
-        expected_question="¿Cuáles son las formas de pago?",
-    ),
-]
-
-summary, details = compare_embedding_models(
-    knowledge_base_path=Path("data/knowledge_base.csv"),
-    embedding_models=[
-        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-        "intfloat/multilingual-e5-small",
-    ],
-    cases=cases,
-    top_k_values=(1, 3, 5),
-)
-
-print(summary.to_string(index=False))
-print(details.to_string(index=False))
+```bash
+python -m src.semantic_benchmark \
+  --model intfloat/multilingual-e5-small \
+  --max-top-k 10 \
+  --split dev \
+  --output artifacts/semantic-retrieval/benchmark-dev.json
 ```
 
-La evaluación produce:
+Validar y resumir el JSON:
 
-- `details`: una fila por consulta y corte Top-K, con el resultado superior,
-  distancia, hit y posición 1-based del documento esperado;
-- `summary`: `hit_rate`, `hits`, `total` y `mean_expected_rank` agrupados por
-  modelo y Top-K.
+```bash
+python scripts/summarize_semantic_benchmark.py \
+  artifacts/semantic-retrieval/benchmark-dev.json \
+  --expected-model intfloat/multilingual-e5-small \
+  --expected-split dev \
+  --expected-top-k 10
+```
 
-Los casos con `hit=False` permiten inspeccionar errores de recuperación; no
-existe una métrica separada llamada `retrieval_error`.
+Baseline actual, con 11 casos `dev` y corpus hash `b3009176…17c`:
 
-El experimento de diez consultas se encuentra en
-`notebooks/embedding_experiments.ipynb`.
+| Métrica | Resultado |
+|---|---:|
+| Recall@1 | 0.545455 |
+| Recall@3 | 0.818182 |
+| Recall@5 | 1.000000 |
+| Recall@10 | 1.000000 |
+| MRR@10 | 0.707576 |
+| Misses@10 | 0 |
 
-### Resultados históricos reportados
+El benchmark guarda resultados por caso y el ranking completo. El corpus es
+pequeño y el benchmark no demuestra calidad general; sirve como contrato de
+regresión para este proyecto.
 
-La siguiente tabla es un snapshot histórico reportado para el conjunto manual de
-diez consultas del prototipo. Se conserva como registro de la documentación
-previa, pero el repositorio no incluye el artefacto de aquella ejecución. El smoke
-test actual de GitHub Actions usa tres consultas y no reproduce esta tabla.
+### Evaluación histórica
+
+`src/evaluation.py` conserva la comparación histórica de embeddings y devuelve
+dos DataFrames: `details`, con hit, distancia y posición esperada por consulta;
+y `summary`, con `hit_rate`, `hits`, `total` y `mean_expected_rank` por modelo y
+corte.
+
+El notebook `notebooks/embedding_experiments.ipynb` registró este snapshot
+histórico sobre diez consultas manuales:
 
 | Modelo | Top-1 | Top-3 | Top-5 | Posición media esperada |
 |---|---:|---:|---:|---:|
 | MiniLM multilingual | 80% | 80% | 100% | 1.8 |
 | multilingual-E5-small | 80% | 90% | 100% | 1.4 |
 
-En ese conjunto pequeño, ambos modelos alcanzaron el mismo resultado en Top-1 y
-Top-5. E5 obtuvo una mayor tasa de aciertos en Top-3 y una mejor posición media
-de la pregunta esperada, por lo que se mantiene como modelo de embeddings por
-defecto del prototipo.
+Estas métricas históricas usan una evaluación distinta del benchmark versionado
+y no deben compararse como si fueran el mismo conjunto.
 
-El conjunto es deliberadamente pequeño y manual. Estos resultados no constituyen
-un benchmark general de embeddings ni garantizan el comportamiento de versiones
-futuras de los modelos o dependencias.
+## Experimentos de reranking
 
-### Semántica actual y ambigüedades de las métricas
+Se implementó un harness experimental aislado para comparar
+`Chroma Top-10 → reranker` sobre `dev`. No modifica `ChromaRetriever`,
+`RAGService`, generación ni el comportamiento productivo.
 
-- `hit_rate@k` es la proporción de consultas cuyo documento esperado aparece
-  dentro del Top-K efectivo.
-- `expected_rank` se calcula una vez usando el máximo Top-K consultado y se copia
-  a todos los cortes. Por eso `mean_expected_rank` puede incluir, por ejemplo,
-  una posición 5 dentro de la fila agregada de Top-1 aunque ese caso sea un miss
-  en Top-1.
-- Los documentos no recuperados tienen rango `NaN`; pandas los excluye de
-  `mean_expected_rank`. La métrica no penaliza misses completos y no es MRR.
-- Si el corpus es menor que los Top-K solicitados, varios cortes pueden colapsar
-  al mismo valor efectivo. Actualmente esas filas duplicadas se agrupan y pueden
-  inflar `hits` y `total`.
-- La pregunta esperada se compara por coincidencia exacta y solo se admite una
-  respuesta relevante por caso.
-- El resumen se ordena por `hit_rate` descendente y luego por rango medio, no por
-  el orden de Top-K solicitado.
+| Sistema | Recall@1 | Recall@3 | Recall@5 | Recall@10 | MRR@10 | Cancelación/reprogramación Top-1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chroma baseline | 0.545455 | 0.818182 | 1.000000 | 1.000000 | 0.707576 | 2/6 |
+| MiniLM cross-encoder | 0.636364 | 0.909091 | 0.909091 | 1.000000 | 0.772727 | 3/6 |
+| GTE multilingual | 0.272727 | 0.636364 | 0.727273 | 1.000000 | 0.508081 | 3/6 |
 
-Estos comportamientos están cubiertos por tests de caracterización y permanecen
-documentados como deuda técnica; no se modificaron en esta etapa.
+- **MiniLM fue rechazado:** mejoró Recall@1 y MRR, pero degradó Recall@5 y no
+  alcanzó el objetivo del grupo crítico.
+- **GTE fue rechazado:** degradó Recall@1, Recall@3, Recall@5 y MRR, con
+  regresiones graves.
+- No se combinaron modelos, no se agregó routing especial y no se usó el split
+  reservado para decidir.
 
-## Imports diferidos
+Informes reproducibles:
 
-Las integraciones pesadas se importan cuando se construyen sus componentes, no
-al importar los módulos:
+- `docs/experiments/semantic-reranking-minilm-dev.md`
+- `docs/experiments/semantic-reranking-gte-dev.md`
+- `docs/experiments/semantic-reranking-summary.md`
 
-- `src/retrieval.py` carga Sentence Transformers y Chroma al crear el retriever;
-- `src/generation.py` carga PyTorch y Transformers al crear el generador;
-- `src/evaluation.py` reutiliza retrieval y no importa el generador.
+Los JSON locales de experimentos están ignorados por Git. La línea de reranking
+queda cerrada y no forma parte del pipeline productivo.
 
-Así, importar `src`, `src.retrieval`, `src.generation` o `src.evaluation` no carga
-Chroma, Sentence Transformers, Transformers ni PyTorch. Esto evita cargar modelos
-y dependencias ML pesadas como efecto lateral del import, hace posibles los tests
-offline y permite reutilizar los componentes por separado. Construir el asistente
-o iniciar una evaluación real sí carga las dependencias y puede descargar modelos
-si no están en caché.
+## Limitaciones conocidas
 
-## Limitación semántica conocida
-
-La base de conocimiento contiene respuestas diferentes para cancelar y
-reprogramar un turno. Sin embargo, en una ejecución observada con E5 y `top_k=3`,
-la consulta:
-
-```text
-¿Cómo hago para cambiar la fecha de mi turno?
-```
-
-no recuperó la entrada de reprogramación dentro de los tres primeros resultados.
-El contexto incluyó documentos sobre solicitud y cancelación de turnos, y
-FLAN-T5 generó una respuesta relacionada con cancelar en lugar de explicar cómo
-reprogramar.
-
-Es un fallo de ranking y selección de contexto, no una ausencia de la respuesta
-en el corpus. El sistema actual no incorpora reranking, clasificación de
-intención, umbral de confianza ni abstención automática. Un pipeline técnicamente
-exitoso no garantiza una respuesta semánticamente correcta.
-
-## Limitaciones y deuda técnica
-
-- Chroma usa `EphemeralClient`: el índice vive en memoria y se reconstruye en
+- La distinción semántica entre cancelación y reprogramación sigue siendo débil:
+  el baseline acierta 2/6 casos del grupo en Top-1.
+- No existe política de rechazo por baja confianza ni umbral calibrado; una
+  recuperación técnicamente válida puede aportar contexto insuficiente.
+- El corpus solo contiene 20 FAQs administrativas y el split `dev` tiene 11
+  casos; no hay intervalos de confianza ni evidencia de generalización.
+- `ChromaRetriever` usa `EphemeralClient`, por lo que reconstruye el índice en
   cada proceso.
-- `compare_embedding_models` vuelve a leer la base y crea un índice independiente
-  por modelo.
-- La ruta por defecto del CSV depende del directorio actual.
-- No hay reranking, umbral de confianza, citas de fuentes ni validación de la
-  respuesta generada.
-- El conjunto de evaluación es pequeño, manual y no incluye intervalos de
-  confianza.
-- Los modelos y la mayoría de las dependencias runtime no fijan versión, por lo
-  que resultados y tiempos pueden variar.
-- La configuración todavía no se obtiene de variables de entorno.
-- No existe API, Docker, persistencia, autenticación, observabilidad ni despliegue
-  preparado para producción.
+- No hay citas, verificación factual de la respuesta generada ni observabilidad.
+- Los modelos de runtime no están fijados a revisiones inmutables; resultados y
+  tiempos pueden variar entre versiones.
+- Las métricas históricas conservan comportamientos caracterizados: rangos `NaN`
+  se excluyen de `mean_expected_rank` y los cortes Top-K colapsados en corpus
+  pequeños pueden duplicar agregados.
+- La configuración aún no usa variables de entorno.
+- No existen API, Docker, autenticación, rate limiting ni despliegue productivo.
 
-## Origen del proyecto
+## Future work
 
-Este proyecto surge de un trabajo práctico desarrollado durante una formación en
-Ciencia de Datos e Inteligencia Artificial. La implementación fue reorganizada
-desde un notebook académico hacia una aplicación CLI modular y verificable.
+Si el proyecto se retomara, los siguientes pasos deberían medirse de uno en uno
+y solo sobre `dev`:
 
-## Autor
+1. redactar aliases equilibrados para las 20 FAQs, con revisión semántica y sin
+   copiar consultas de evaluación;
+2. comparar el baseline `question + answer` con una representación
+   `question + aliases + answer`;
+3. evaluar después `question + aliases` o embeddings separados para intención y
+   respuesta, sin mezclar cambios experimentales;
+4. calibrar una política explícita de rechazo cuando el contexto no sea
+   suficiente;
+5. solo tras estabilizar calidad, considerar API, Docker y despliegue.
+
+Ninguno de estos puntos está implementado en la versión actual.
+
+## Origen y autor
+
+El proyecto nació como trabajo práctico de una formación en Ciencia de Datos e
+Inteligencia Artificial y fue reorganizado como una aplicación RAG modular,
+testeable y auditable.
 
 **Moisés Lobayza**
-
-Estudiante de Ciencia de Datos e Inteligencia Artificial.
