@@ -13,7 +13,6 @@ from typing import Literal, Protocol, cast
 from .evaluation_dataset import (
     SEMANTIC_RETRIEVAL_DATASET_SCHEMA_VERSION,
     SemanticEvaluationCase,
-    build_faq_id,
     load_semantic_retrieval_cases,
 )
 from .knowledge_base import (
@@ -157,23 +156,26 @@ class SemanticBenchmarkRun:
 
 
 def compute_corpus_sha256(
+    faq_ids: Sequence[str],
     questions: Sequence[str],
     answers: Sequence[str],
 ) -> str:
     """Hash the ordered semantic corpus using a platform-neutral encoding."""
 
-    if len(questions) != len(answers):
-        raise ValueError("Corpus questions and answers must have the same length.")
-    if not questions:
+    if len({len(faq_ids), len(questions), len(answers)}) != 1:
+        raise ValueError(
+            "Corpus FAQ IDs, questions and answers must have the same length."
+        )
+    if not faq_ids:
         raise ValueError("The corpus must contain at least one document.")
 
     records = [
         {
-            "faq_id": build_faq_id(str(question)),
+            "faq_id": str(faq_id),
             "question": str(question),
             "answer": str(answer),
         }
-        for question, answer in zip(questions, answers)
+        for faq_id, question, answer in zip(faq_ids, questions, answers)
     ]
     payload = json.dumps(
         records,
@@ -237,13 +239,18 @@ def _build_ranking_rows(
                 "Retriever metadata must include pregunta_original for case: "
                 f"{case.case_id}"
             )
+        retrieved_faq_id = str(metadata.get("faq_id", "")).strip()
+        if not retrieved_faq_id:
+            raise ValueError(
+                "Retriever metadata must include faq_id for case: "
+                f"{case.case_id}"
+            )
 
         distance = float(raw_distance)
         if not math.isfinite(distance):
             raise ValueError(
                 f"Retriever returned a non-finite distance for case: {case.case_id}"
             )
-        retrieved_faq_id = build_faq_id(question)
         ranking.append(
             RankingResult(
                 case_id=case.case_id,
@@ -407,8 +414,9 @@ def run_semantic_retrieval_benchmark(
         requested_top_k=max_top_k,
         effective_top_k=effective_top_k,
         corpus_sha256=compute_corpus_sha256(
-            knowledge_base["pregunta"].astype(str).tolist(),
-            knowledge_base["respuesta"].astype(str).tolist(),
+            knowledge_base["faq_id"].astype(str).tolist(),
+            knowledge_base["question"].astype(str).tolist(),
+            knowledge_base["answer"].astype(str).tolist(),
         ),
         document_count=document_count,
         dataset_schema_version=SEMANTIC_RETRIEVAL_DATASET_SCHEMA_VERSION,

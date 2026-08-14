@@ -39,7 +39,10 @@ class EmbeddingRetrieverEvaluator:
         self.documents = build_documents(self.knowledge_base)
         self.ids = build_ids(self.documents)
         self.metadatas = [
-            {"pregunta_original": metadata["pregunta_original"]}
+            {
+                "faq_id": metadata["faq_id"],
+                "pregunta_original": metadata["pregunta_original"],
+            }
             for metadata in build_metadatas(self.knowledge_base)
         ]
 

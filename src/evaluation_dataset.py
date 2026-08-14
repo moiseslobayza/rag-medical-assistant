@@ -43,7 +43,7 @@ class SemanticEvaluationCase:
 
 
 def build_faq_id(question: str) -> str:
-    """Build an evaluation-only ID from a canonical knowledge-base question."""
+    """Build the historical slug used to migrate legacy FAQ identities."""
 
     decomposed = unicodedata.normalize("NFKD", question)
     without_accents = "".join(
@@ -61,19 +61,7 @@ def _load_available_faq_ids(knowledge_base_path: str | Path) -> frozenset[str]:
     knowledge_base = validate_knowledge_base(
         load_knowledge_base(knowledge_base_path)
     )
-    faq_ids = [build_faq_id(question) for question in knowledge_base["pregunta"]]
-
-    duplicate_ids = sorted(
-        faq_id for faq_id, count in Counter(faq_ids).items() if count > 1
-    )
-    if duplicate_ids:
-        duplicates = ", ".join(duplicate_ids)
-        raise ValueError(
-            "Knowledge-base questions generate duplicate FAQ IDs: "
-            f"{duplicates}"
-        )
-
-    return frozenset(faq_ids)
+    return frozenset(knowledge_base["faq_id"].astype(str))
 
 
 def _required_value(

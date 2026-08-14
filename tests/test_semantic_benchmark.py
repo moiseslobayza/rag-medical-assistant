@@ -41,9 +41,11 @@ class FakeRetriever:
     def __init__(
         self,
         rankings: dict[str, list[tuple[str, float]]],
+        faq_ids_by_question: dict[str, str],
         top_k: int,
     ) -> None:
         self.rankings = rankings
+        self.faq_ids_by_question = faq_ids_by_question
         self.top_k = top_k
         self.queries: list[str] = []
 
@@ -54,6 +56,7 @@ class FakeRetriever:
             documents=[f"Document for {canonical}" for canonical, _ in ranking],
             metadatas=[
                 {
+                    "faq_id": self.faq_ids_by_question[canonical],
                     "pregunta_original": canonical,
                     "respuesta_original": f"Answer for {canonical}",
                 }
@@ -64,14 +67,23 @@ class FakeRetriever:
 
 
 class RecordingRetrieverFactory:
-    def __init__(self, rankings: dict[str, list[tuple[str, float]]]) -> None:
+    def __init__(
+        self,
+        rankings: dict[str, list[tuple[str, float]]],
+        faq_ids_by_question: dict[str, str],
+    ) -> None:
         self.rankings = rankings
+        self.faq_ids_by_question = faq_ids_by_question
         self.calls: list[dict[str, Any]] = []
         self.retriever: FakeRetriever | None = None
 
     def __call__(self, **kwargs: Any) -> FakeRetriever:
         self.calls.append(kwargs)
-        self.retriever = FakeRetriever(self.rankings, kwargs["top_k"])
+        self.retriever = FakeRetriever(
+            self.rankings,
+            self.faq_ids_by_question,
+            kwargs["top_k"],
+        )
         return self.retriever
 
 
@@ -103,13 +115,21 @@ def _write_csv(
 def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
     questions = [f"Canonical question {index}?" for index in range(1, 13)]
     answers = [f"Canonical answer {index}." for index in range(1, 13)]
+    faq_ids = [f"faq_permanent_record_{index}" for index in range(1, 13)]
     knowledge_base_path = tmp_path / "knowledge_base.csv"
     _write_csv(
         knowledge_base_path,
-        ["pregunta", "respuesta"],
+        ["faq_id", "intent", "category", "question", "aliases", "answer"],
         [
-            {"pregunta": question, "respuesta": answer}
-            for question, answer in zip(questions, answers)
+            {
+                "faq_id": faq_id,
+                "intent": "appointment_booking",
+                "category": "appointments",
+                "question": question,
+                "aliases": "[]",
+                "answer": answer,
+            }
+            for faq_id, question, answer in zip(faq_ids, questions, answers)
         ],
     )
 
@@ -117,7 +137,7 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         {
             "case_id": "dev_rank_1",
             "query": "dev query rank one",
-            "expected_faq_id": build_faq_id(questions[0]),
+            "expected_faq_id": faq_ids[0],
             "intent": "intent_one",
             "confusion_group": "close_intents",
             "answerable": "true",
@@ -126,7 +146,7 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         {
             "case_id": "dev_rank_3",
             "query": "dev query rank three",
-            "expected_faq_id": build_faq_id(questions[2]),
+            "expected_faq_id": faq_ids[2],
             "intent": "intent_three",
             "confusion_group": "",
             "answerable": "true",
@@ -135,7 +155,7 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         {
             "case_id": "dev_rank_11",
             "query": "dev query rank eleven",
-            "expected_faq_id": build_faq_id(questions[10]),
+            "expected_faq_id": faq_ids[10],
             "intent": "intent_eleven",
             "confusion_group": "",
             "answerable": "true",
@@ -153,7 +173,7 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         {
             "case_id": "test_rank_5",
             "query": "test query rank five",
-            "expected_faq_id": build_faq_id(questions[4]),
+            "expected_faq_id": faq_ids[4],
             "intent": "intent_five",
             "confusion_group": "",
             "answerable": "true",
@@ -162,7 +182,7 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         {
             "case_id": "test_rank_10",
             "query": "test query rank ten",
-            "expected_faq_id": build_faq_id(questions[9]),
+            "expected_faq_id": faq_ids[9],
             "intent": "intent_ten",
             "confusion_group": "close_intents",
             "answerable": "true",
@@ -183,13 +203,17 @@ def benchmark_fixture(tmp_path: Path) -> SimpleNamespace:
         cases[4]["query"]: _ranking_with_target(questions, questions[4], 5),
         cases[5]["query"]: _ranking_with_target(questions, questions[9], 10),
     }
-    factory = RecordingRetrieverFactory(rankings)
+    factory = RecordingRetrieverFactory(
+        rankings,
+        dict(zip(questions, faq_ids)),
+    )
 
     return SimpleNamespace(
         answers=answers,
         cases=cases,
         dataset_path=dataset_path,
         factory=factory,
+        faq_ids=faq_ids,
         knowledge_base_path=knowledge_base_path,
         questions=questions,
     )
@@ -263,9 +287,7 @@ def test_runner_builds_rankings_metrics_margins_and_metadata(
         for row in run.rankings
         if row.case_id == "dev_rank_11" and row.rank == 11
     )
-    assert target_at_11.retrieved_faq_id == build_faq_id(
-        benchmark_fixture.questions[10]
-    )
+    assert target_at_11.retrieved_faq_id == benchmark_fixture.faq_ids[10]
     assert target_at_11.retrieved_question == benchmark_fixture.questions[10]
     assert target_at_11.distance == pytest.approx(1.1)
     assert target_at_11.similarity == pytest.approx(-0.1)
@@ -315,13 +337,22 @@ def test_runner_uses_the_full_small_corpus_and_has_no_singleton_margin(
     question = "Only canonical question?"
     _write_csv(
         benchmark_fixture.knowledge_base_path,
-        ["pregunta", "respuesta"],
-        [{"pregunta": question, "respuesta": "Only canonical answer."}],
+        ["faq_id", "intent", "category", "question", "aliases", "answer"],
+        [
+            {
+                "faq_id": "faq_only_permanent_record",
+                "intent": "appointment_booking",
+                "category": "appointments",
+                "question": question,
+                "aliases": "[]",
+                "answer": "Only canonical answer.",
+            }
+        ],
     )
     case = {
         "case_id": "only_case",
         "query": "only semantic query",
-        "expected_faq_id": build_faq_id(question),
+        "expected_faq_id": "faq_only_permanent_record",
         "intent": "only_intent",
         "confusion_group": "",
         "answerable": "true",
@@ -329,7 +360,8 @@ def test_runner_uses_the_full_small_corpus_and_has_no_singleton_margin(
     }
     _write_csv(benchmark_fixture.dataset_path, CASE_FIELDS, [case])
     benchmark_fixture.factory = RecordingRetrieverFactory(
-        {case["query"]: [(question, 0.25)]}
+        {case["query"]: [(question, 0.25)]},
+        {question: "faq_only_permanent_record"},
     )
 
     run = _run(benchmark_fixture, max_top_k=10)
@@ -347,47 +379,78 @@ def test_runner_uses_the_full_small_corpus_and_has_no_singleton_margin(
     assert result.top1_top2_margin is None
 
 
+def test_runner_uses_explicit_metadata_faq_id_instead_of_question_slug(
+    benchmark_fixture: SimpleNamespace,
+) -> None:
+    run = _run(benchmark_fixture, split="dev")
+
+    first_ranking = next(
+        row
+        for row in run.rankings
+        if row.case_id == "dev_rank_1" and row.rank == 1
+    )
+
+    assert first_ranking.retrieved_question == benchmark_fixture.questions[0]
+    assert first_ranking.retrieved_faq_id == benchmark_fixture.faq_ids[0]
+    assert first_ranking.retrieved_faq_id != build_faq_id(
+        first_ranking.retrieved_question
+    )
+    assert first_ranking.is_expected_target is True
+
+
 def test_corpus_hash_is_stable_and_sensitive_to_order_and_content(
     benchmark_fixture: SimpleNamespace,
 ) -> None:
     digest = compute_corpus_sha256(
+        benchmark_fixture.faq_ids,
         benchmark_fixture.questions,
         benchmark_fixture.answers,
     )
 
     assert digest == (
-        "a8ec4660945da1c5bf63f644324099ee2dc4b41954cc34e381bd811e01e0e8e3"
+        "9a02118f7065063ad839450abde8028250ae359d0a2c349ea3992a1acf811249"
     )
     assert digest == compute_corpus_sha256(
+        list(benchmark_fixture.faq_ids),
         list(benchmark_fixture.questions),
         list(benchmark_fixture.answers),
     )
     assert digest != compute_corpus_sha256(
+        list(reversed(benchmark_fixture.faq_ids)),
         list(reversed(benchmark_fixture.questions)),
         list(reversed(benchmark_fixture.answers)),
     )
     changed_answers = [*benchmark_fixture.answers]
     changed_answers[-1] = "Changed answer."
     assert digest != compute_corpus_sha256(
+        benchmark_fixture.faq_ids,
         benchmark_fixture.questions,
         changed_answers,
+    )
+    changed_faq_ids = [*benchmark_fixture.faq_ids]
+    changed_faq_ids[-1] = "faq_reassigned_identity"
+    assert digest != compute_corpus_sha256(
+        changed_faq_ids,
+        benchmark_fixture.questions,
+        benchmark_fixture.answers,
     )
 
 
 @pytest.mark.parametrize(
-    ("questions", "answers", "message"),
+    ("faq_ids", "questions", "answers", "message"),
     [
-        ([], [], "at least one document"),
-        (["Question"], [], "same length"),
+        ([], [], [], "at least one document"),
+        (["faq_question"], ["Question"], [], "same length"),
     ],
 )
 def test_corpus_hash_rejects_invalid_inputs(
+    faq_ids: list[str],
     questions: list[str],
     answers: list[str],
     message: str,
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        compute_corpus_sha256(questions, answers)
+        compute_corpus_sha256(faq_ids, questions, answers)
 
 
 def test_json_output_has_fixed_structured_schemas(
@@ -483,7 +546,12 @@ def test_runner_rejects_malformed_retrieval_results(
                 )
             return RetrievalResult(
                 documents=["document"],
-                metadatas=[{"pregunta_original": "Canonical question 1?"}],
+                metadatas=[
+                    {
+                        "faq_id": "faq_permanent_record_1",
+                        "pregunta_original": "Canonical question 1?",
+                    }
+                ],
                 distances=[float("nan")],
             )
 
